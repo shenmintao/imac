@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Native macOS Apple Silicon boot script for iDroid with GPU hardware rendering
-# (AppKit CAMetalLayer window + Mesa KosmicKrisp Vulkan + zero-copy 16 KiB surfaces).
+# (AppKit CAMetalLayer window + native Metal.framework or fallback KosmicKrisp Vulkan).
 #
 # Usage:
 #   scripts/boot-macos.sh [ikernel options]        # boot iOS with Apple Silicon GPU
@@ -27,11 +27,12 @@ IKERNEL="$REPO/build/macos/ikernel"
 NETCFG_BIN="$REPO/build/macos/idroid-netcfg"
 GPU_DIR="$REPO/build/macos/gpu"
 GPU_HOST="$GPU_DIR/bin/gpu-host"
+GPU_BACKEND="$(cat "$GPU_DIR/.backend" 2>/dev/null || echo vulkan)"
 ICD="${VK_ICD_FILENAMES:-/opt/homebrew/opt/mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json}"
 
 stop_all() {
-  pkill -9 -f "$IKERNEL" 2>/dev/null || true
-  pkill -9 -f "$GPU_HOST" 2>/dev/null || true
+  pkill -9 -f "build/macos/ikernel" 2>/dev/null || true
+  pkill -9 -f "gpu/bin/gpu-host" 2>/dev/null || true
   sleep 0.3
   rm -f "$SOCKET"
 }
@@ -226,15 +227,23 @@ if [ "$USE_GPU" = 1 ]; then
     echo "Missing $GPU_HOST; run scripts/build-macos.sh first." >&2
     exit 1
   fi
-  if [ ! -f "$ICD" ]; then
-    echo "Missing KosmicKrisp Vulkan ICD at $ICD; install Homebrew mesa + vulkan-loader." >&2
-    exit 1
-  fi
-  # shellcheck disable=SC2086
-  VK_ICD_FILENAMES="$ICD" \
+  if [ "$GPU_BACKEND" = metal ]; then
+    # Native Apple Silicon Metal backend: no Vulkan ICD or Mesa KosmicKrisp needed.
+    # shellcheck disable=SC2086
     DYLD_LIBRARY_PATH="$GPU_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
-    "$GPU_HOST" ${HOST_FLAGS--v} --window "$SOCKET" > "$HOST_LOG" 2>&1 < /dev/null &
-  HOST_PID=$!
+      "$GPU_HOST" ${HOST_FLAGS--v} --window "$SOCKET" > "$HOST_LOG" 2>&1 < /dev/null &
+    HOST_PID=$!
+  else
+    if [ ! -f "$ICD" ]; then
+      echo "Missing KosmicKrisp Vulkan ICD at $ICD; install Homebrew mesa + vulkan-loader." >&2
+      exit 1
+    fi
+    # shellcheck disable=SC2086
+    VK_ICD_FILENAMES="$ICD" \
+      DYLD_LIBRARY_PATH="$GPU_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+      "$GPU_HOST" ${HOST_FLAGS--v} --window "$SOCKET" > "$HOST_LOG" 2>&1 < /dev/null &
+    HOST_PID=$!
+  fi
 
   for _ in $(seq 1 60); do
     [ -S "$SOCKET" ] && break
@@ -250,14 +259,23 @@ if [ "$USE_GPU" = 1 ]; then
     exit 1
   fi
 
-  GPU_ARGS=(
-    --gpu "$SOCKET"
-    --gpu-not cameracaptured
-    --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
-    --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
-    --guest-env RB_DISABLE_GPU=1
-    --guest-env CA_DISABLE_COMPUTE_BLUR=1
-  )
+  if [ "$GPU_BACKEND" = metal ]; then
+    GPU_ARGS=(
+      --gpu "$SOCKET"
+      --gpu-not cameracaptured
+      --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+      --guest-env RB_DISABLE_GPU=1
+    )
+  else
+    GPU_ARGS=(
+      --gpu "$SOCKET"
+      --gpu-not cameracaptured
+      --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+      --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+      --guest-env RB_DISABLE_GPU=1
+      --guest-env CA_DISABLE_COMPUTE_BLUR=1
+    )
+  fi
   if [ -n "${REFRESH:-}" ]; then
     GPU_ARGS+=(--refresh "$REFRESH")
   fi

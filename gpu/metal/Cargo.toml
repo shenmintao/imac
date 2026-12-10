@@ -1,0 +1,20 @@
+[package]
+name = "reims-vgpu-metal"
+description = "Native macOS Apple Silicon Metal backend for reims-vgpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+
+[dependencies]
+reims-vgpu-vulkan = { path = "../../work/src/reims-vgpu/crates/reims-vgpu-vulkan" }
+objc2 = { version = "0.6.4", features = ["exception"] }
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+block2 = "0.6.2"
+parking_lot = "0.12.5"
+log = { version = "0.4.34", features = ["kv"] }
+libc = "0.2.180"
+
+[lints]
+

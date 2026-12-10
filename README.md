@@ -13,21 +13,23 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 This fork ports iDroid natively to **Apple Silicon Macs (M1/M2/M3/M4, macOS ARM64)** with no hypervisor or VM:
 
-- **Apple Silicon GPU hardware rendering**: Metal -> `reims-vgpu` -> `metal2vulkan` -> Mesa KosmicKrisp Vulkan -> AppKit `CAMetalLayer` zero-copy 16 KiB surfaces (`scripts/build-macos.sh`, `gpu/host/display_out.hpp`).
+- **Native Apple Silicon Metal GPU rendering (default)**: Guest iOS Metal -> `reims-vgpu` -> `reims-vgpu-metal` (`gpu/metal/`) -> host `Metal.framework` + AppKit `CAMetalLayer` directly on Apple Silicon — **zero Vulkan, Mesa KosmicKrisp, or `metal2vulkan` shader translation**. iOS `.metallib` AIR shaders compile directly on Apple Silicon with hardware CoreAnimation compute blur and compressed CG images enabled (`--backend vulkan` remains available as a fallback).
 - **Host networking pass-through**: BSD sockets, `NECP` (with Skywalk-to-BSD fallback), `kevent` `EVFILT_SOCK`/`EVFILT_EXCEPT`, `CTL_NET` `sysctl`, and a lightweight iOS guest daemon (`guest/netcfg/idroid_netcfg.m`) that syncs the Mac's live IPv4, router, and DNS into guest `configd` and `/var/run/resolv.conf`.
 - **Desktop app launchers & mouse/wheel controls**:
   - `scripts/install-desktop-macos.sh` creates `~/Desktop/iDroid.app` and `~/Desktop/停止 iDroid.app`.
   - Left click/drag maps to touch; **scroll wheel / trackpad scroll maps to two-finger pinch-to-zoom** around the cursor (with seamless re-clutching for continuous zoom in Maps, Photos, etc.); `F1`–`F4` map to Home, Side/Power, Vol-, Vol+.
 
 ```sh
-# 1. Install dependencies (Homebrew): cmake ninja go rustup mesa vulkan-loader
+# 1. Install dependencies (Homebrew): cmake ninja go rustup
+#    (Optional, only if using --backend vulkan fallback: mesa vulkan-loader)
 # 2. Fetch & unpack iOS 27.2.1 (24B156) firmware into work/root
 python3 scripts/fetch-firmware.py
 
-# 3. Build ikernel, idroid-netcfg, reims-vgpu, and gpu-host
-scripts/build-macos.sh
+# 3. Build ikernel, idroid-netcfg, reims-vgpu (native Metal), and gpu-host
+scripts/build-macos.sh               # default: --backend metal
+# scripts/build-macos.sh --backend vulkan  # optional fallback
 
-# 4. Boot with Apple Silicon GPU (or install Desktop .app launchers)
+# 4. Boot with native Apple Silicon Metal GPU (or install Desktop .app launchers)
 scripts/boot-macos.sh
 scripts/install-desktop-macos.sh
 ```
