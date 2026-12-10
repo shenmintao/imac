@@ -471,6 +471,39 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+// configd's InterfaceNamer waits up to WaitStackTimeout (300 s) for IONetworkStack before
+// publishing *QUIET* on Plugin:InterfaceNamer. While waiting, __SCNetworkInterfaceCopyAllWithPreferences
+// blocks callers (notably Settings/Preferences' main thread) in SCDynamicStoreNotifyWait.
+void add_network_stack() {
+  if (g_nodes.empty()) return;
+  int resources = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  const int parent = resources >= 0 ? resources : 0;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "IONetworkStack";
+  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("IONetworkStack")},
+                  {"IOProviderClass", str("IOResources")},
+                  {"IOMatchCategory", str("IONetworkStack")}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -494,6 +527,7 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  add_network_stack();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1273,7 +1307,8 @@ void input_from_host(const hostlink::Input& in) {
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
+         cls == "IONetworkStack";
 }
 
 // The layout properties of an IOSurface creation dictionary.
