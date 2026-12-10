@@ -3,17 +3,19 @@
 // BSD system calls.
 #include <dirent.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+
+#include "os_compat.h"
+#ifdef __APPLE__
+extern "C" ssize_t __getdirentries64(int fd, void* buf, size_t bufsize, off_t* position);
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -62,11 +64,8 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
-  char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, host, sizeof host - 1);
-  if (n <= 0) return false;
-  host[n] = 0;
+  char host[path::kMax];
+  if (!os::fd_path(fd, host, sizeof host)) return false;
   size_t rl = strlen(path::root());
   if (strncmp(host, path::root(), rl) != 0) return false;
   strcpy(out, host[rl] ? host + rl : "/");
@@ -103,11 +102,8 @@ bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
 
 // Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
 bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr) {
-  char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, host, sizeof host - 1);
-  if (n <= 0) return false;
-  host[n] = 0;
+  char host[path::kMax];
+  if (!os::fd_path(fd, host, sizeof host)) return false;
   return host_path_is_disk(host, rdev) && fstat(fd, st) == 0;
 }
 
@@ -193,8 +189,13 @@ Sys do_mmap(const uint64_t* a) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
+#ifdef __APPLE__
+    addr = vm::allocate(len, anon ? vm::heap_range_lo() : (addr ? addr : vm::kAllocHint));
+    if (!addr && anon) addr = vm::allocate(len, vm::kAllocHint);
+#else
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
-    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
+    addr = vm::allocate(len, heap ? vm::heap_range_lo() : (addr ? addr : vm::kAllocHint));
+#endif
     if (!addr) return Sys::fail(d::ENOMEM_);
   }
   int lflags = MAP_FIXED | ((flags & d::MAP_SHARED_) ? MAP_SHARED : MAP_PRIVATE);
@@ -208,6 +209,42 @@ Sys do_mmap(const uint64_t* a) {
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
+#ifdef __APPLE__
+  // On macOS SIP, mapping an unsigned file with PROT_EXEC fails with EPERM. Map anonymous
+  // RW pages, pread the file bytes, rewrite any guest `svc #0x80` -> `brk #0x7d2`, and then
+  // switch to the requested protection.
+  void* r = nullptr;
+  if (code) {
+    r = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == MAP_FAILED) {
+      int e = errno;
+      if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
+      return Sys::fail(d::err(e));
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > off) {
+      uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
+      uint64_t want = in_file < len ? in_file : len;
+      uint64_t done = 0;
+      while (done < want) {
+        ssize_t n = pread(fd, reinterpret_cast<uint8_t*>(addr) + done, want - done, off + static_cast<off_t>(done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<uint64_t>(n);
+      }
+      loader::rewrite_tpidrro(addr, done & ~3ull);
+    }
+    mprotect(r, len, prot);
+  } else {
+    r = mmap(reinterpret_cast<void*>(addr), len, prot, lflags, anon ? -1 : fd, anon ? 0 : off);
+    if (r == MAP_FAILED) {
+      int e = errno;
+      if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
+      return Sys::fail(d::err(e));
+    }
+  }
+#else
   void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                  anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
@@ -223,6 +260,7 @@ Sys do_mmap(const uint64_t* a) {
     }
     mprotect(r, len, prot);
   }
+#endif
   vm::mark(addr, len, true);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
@@ -300,6 +338,30 @@ Sys do_fcntl(const uint64_t* a) {
       if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
       memcpy(&df, gp<uint8_t>(arg), sizeof df);
       bool ofd = cmd >= 90;
+#ifdef __APPLE__
+      struct flock lf {};
+      lf.l_type = df.type == 1 ? F_RDLCK : df.type == 3 ? F_WRLCK : F_UNLCK;
+      lf.l_whence = df.whence;
+      lf.l_start = df.start;
+      lf.l_len = df.len;
+      lf.l_pid = 0;
+      int lcmd = cmd == 7 ? F_GETLK : cmd == 8 ? F_SETLK : cmd == 9 ? F_SETLKW : cmd;
+      (void)ofd;
+      if (cmd == 10 || cmd == 93) {
+        struct { int64_t sec, nsec; } to;
+        if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
+        memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
+        int64_t left_ms = to.sec * 1000 + to.nsec / 1000000;
+        lcmd = cmd == 10 ? F_SETLK : 90 /*F_OFD_SETLK*/;
+        for (;;) {
+          if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
+          if (errno != EAGAIN && errno != EACCES) return Sys::fail(d::err(errno));
+          if (left_ms <= 0) return Sys::fail(d::ETIMEDOUT_);
+          usleep(5000);
+          left_ms -= 5;
+        }
+      }
+#else
       struct flock64 lf {};
       lf.l_type = df.type == 1 ? F_RDLCK : df.type == 3 ? F_WRLCK : F_UNLCK;
       lf.l_whence = df.whence;
@@ -325,6 +387,7 @@ Sys do_fcntl(const uint64_t* a) {
           left_ms -= 5;
         }
       }
+#endif
       if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
       if (cmd == 7 || cmd == 92) {
         df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;
@@ -357,6 +420,16 @@ Sys do_getdirentries64(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   uint8_t* out = gp<uint8_t>(a[1]);
   size_t cap = a[2];
+#ifdef __APPLE__
+  off_t pos = 0;
+  ssize_t n = __getdirentries64(fd, out, cap, &pos);
+  if (n < 0) return Sys::fail(d::err(errno));
+  if (a[3]) {
+    int64_t p = static_cast<int64_t>(pos);
+    memcpy(gp<uint8_t>(a[3]), &p, 8);
+  }
+  return Sys::ok(static_cast<uint64_t>(n));
+#else
   char buf[8192];
   size_t used = 0;
   while (true) {
@@ -398,6 +471,7 @@ Sys do_getdirentries64(const uint64_t* a) {
     memcpy(gp<uint8_t>(a[3]), &p, 8);
   }
   return Sys::ok(used);
+#endif
 }
 
 // ulock: the low byte of op is the type (XNU: 1 COMPARE_AND_WAIT, 2 UNFAIR_LOCK,
@@ -437,13 +511,13 @@ Sys psynch_cvwait(const uint64_t* a) {
   // A mutex passed in had waiters when libpthread released it: the kernel hands it on
   // (XNU's mutexdrop) before the waiter sleeps.
   if (a[3]) psynch_mutexdrop(a[3]);
-  long r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, nullptr, 0);
+  long r = os::futex(u, FUTEX_WAIT, static_cast<int>(seen), tp);
   if (r != 0 && errno == ETIMEDOUT) return Sys::fail(d::ETIMEDOUT_);
   return Sys::fail(d::EINTR_);
 }
 
 Sys psynch_cvwake(uint64_t cv, bool all) {
-  syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+  os::futex(cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1);
   return Sys::ok(0);
 }
 
@@ -584,7 +658,7 @@ void rw_wake_first(RwQueue& q, int kind, uint32_t bits) {
   --q.count[kind];
   w->bits = bits;
   w->granted.store(1, std::memory_order_release);
-  syscall(SYS_futex, &w->granted, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  os::futex(&w->granted, FUTEX_WAKE_PRIVATE, 1);
 }
 
 // Waiters of a kind up to a sequence number.
@@ -706,7 +780,7 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
   rw_enqueue(*q, kind, &self);
   rw_table_unlock();
   while (!self.granted.load(std::memory_order_acquire))
-    syscall(SYS_futex, &self.granted, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    os::futex(&self.granted, FUTEX_WAIT_PRIVATE, 0);
   return Sys::ok(self.bits);
 }
 
@@ -784,7 +858,7 @@ Sys psynch_mutexwait(uint64_t m) {
       if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
       continue;
     }
-    syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    os::futex(&g->grants, FUTEX_WAIT_PRIVATE, 0);
   }
 }
 
@@ -792,7 +866,7 @@ Sys psynch_mutexdrop(uint64_t m) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
   g->grants.fetch_add(1);
-  syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  os::futex(&g->grants, FUTEX_WAKE_PRIVATE, 1);
   return Sys::ok(0);
 }
 
@@ -848,8 +922,8 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   // a shared one across processes reports one, which costs at most a needless wake).
   bool unfair = type == 2 || type == 4;
   if (type == 2) ulock_waiter_enter(addr);
-  long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
-                   static_cast<uint32_t>(value), tp, 0, 0);
+  long r = os::futex(reinterpret_cast<void*>(addr), shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
+                     static_cast<int>(static_cast<uint32_t>(value)), tp);
   int err = r < 0 ? errno : 0;
   uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
@@ -862,7 +936,7 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   bool all = op & 0x100;  // ULF_WAKE_ALL
-  long r = syscall(SYS_futex, addr, shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, 0, 0, 0);
+  long r = os::futex(reinterpret_cast<void*>(addr), shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1);
   if (r < 0) return ulock_result(op, d::err(errno));
   if (r == 0) return ulock_result(op, d::ENOENT_);
   return ulock_result(op, 0);
@@ -942,6 +1016,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel:
       if (static_cast<int>(a[0]) == kLogFd) return Sys::fail(d::EBADF_);
+      kevent::on_close(static_cast<int>(a[0]));
       return host(close(static_cast<int>(a[0])));
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -967,10 +1042,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char hp_buf[path::kMax];
       const char* hp = nullptr;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-        ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
-        if (n > 0) { hp_buf[n] = 0; hp = hp_buf; }
+        if (os::fd_path(fd, hp_buf, sizeof hp_buf)) hp = hp_buf;
       }
       // (Whether it was opened by its block or its raw name is not kept: raw.)
       uint32_t rdev;
@@ -1064,7 +1136,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (static_cast<uint32_t>(a[1]) == 0x40487413u)
         return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
       if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
-        return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
+        return host(ioctl(static_cast<int>(a[0]), TIOCGWINSZ, gp<void>(a[2])));
       }
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
@@ -1080,7 +1152,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
         }
         case 0x4004667fu:  // FIONREAD
-          return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
+          return host(ioctl(static_cast<int>(a[0]), FIONREAD, gp<void>(a[2])));
         case 0x20006601u:  // FIOCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
@@ -1089,6 +1161,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
       }
+#ifdef __APPLE__
+      {
+        uint32_t grp = (static_cast<uint32_t>(a[1]) >> 8) & 0xffu;
+        if (grp == 'i' || grp == 's') {
+          return host(ioctl(static_cast<int>(a[0]), static_cast<unsigned long>(a[1]), gp<void>(a[2])));
+        }
+      }
+#endif
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
@@ -1123,9 +1203,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             for (uint32_t k = 0; k < count; ++k) {
               uint64_t ext[2];  // offset, length
               memcpy(ext, gp<uint8_t>(extents) + 16ull * k, 16);
+#ifdef __APPLE__
+              struct fpunchhole ph{0, 0, static_cast<off_t>(ext[0]), static_cast<off_t>(ext[1])};
+              if (fcntl(static_cast<int>(a[0]), F_PUNCHHOLE, &ph) != 0) {
+                static const uint8_t z[4096] = {};
+                uint64_t off = ext[0], rem = ext[1];
+                while (rem > 0) {
+                  size_t chunk = rem > sizeof z ? sizeof z : static_cast<size_t>(rem);
+                  if (pwrite(static_cast<int>(a[0]), z, chunk, static_cast<off_t>(off)) != static_cast<ssize_t>(chunk))
+                    return Sys::fail(d::err(errno));
+                  off += chunk;
+                  rem -= chunk;
+                }
+              }
+#else
               if (fallocate(static_cast<int>(a[0]), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                             static_cast<off_t>(ext[0]), static_cast<off_t>(ext[1])) != 0)
                 return Sys::fail(d::err(errno));
+#endif
             }
             return Sys::ok();
           }
@@ -1148,6 +1243,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
+#ifdef __APPLE__
+      if (prot & PROT_EXEC) {
+        if (mprotect(reinterpret_cast<void*>(addr), len, prot | PROT_WRITE) == 0) {
+          loader::rewrite_tpidrro(addr, len & ~3ull);
+          return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+        }
+        // Unsigned file-backed page promoted to PROT_EXEC: materialize as anonymous pages.
+        void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tmp != MAP_FAILED) {
+          memcpy(tmp, reinterpret_cast<void*>(addr), len);
+          if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+                   MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) {
+            memcpy(reinterpret_cast<void*>(addr), tmp, len);
+            munmap(tmp, len);
+            loader::rewrite_tpidrro(addr, len & ~3ull);
+            return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+          }
+          munmap(tmp, len);
+        }
+      }
+#endif
       return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
     }
     case B_mincore: {
@@ -1164,7 +1280,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       for (uint64_t i = 0; i < pages; ++i) {
         unsigned char hv[16] = {};
         bool in = false;
+#ifdef __APPLE__
+        if (per <= sizeof hv && ::mincore(reinterpret_cast<void*>(lo + i * vm::kPage), vm::kPage,
+                                          reinterpret_cast<char*>(hv)) == 0)
+#else
         if (per <= sizeof hv && ::mincore(reinterpret_cast<void*>(lo + i * vm::kPage), vm::kPage, hv) == 0)
+#endif
           for (uint64_t k = 0; k < per; ++k) in |= hv[k] & 1;
         *gp<uint8_t>(a[2] + i) = in ? 1 : 0;
       }
@@ -1175,9 +1296,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // on it). Whole host pages inside the range are dropped (anonymous private memory
       // comes back zero); the rest is cleared by hand.
       if (a[2] == 11 && a[1]) {
-        uint64_t lo = a[0], hi = a[0] + a[1];
+        uint64_t lo = a[0];
         if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
         memobj::prepare_write(lo, a[1]);
+#ifdef __APPLE__
+        // macOS MADV_DONTNEED does not zero anonymous memory; clear explicitly.
+        memset(reinterpret_cast<void*>(lo), 0, a[1]);
+#else
+        uint64_t hi = a[0] + a[1];
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
         if (plo < phi) {
           if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
@@ -1188,14 +1314,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         } else {
           memset(reinterpret_cast<void*>(lo), 0, a[1]);
         }
+#endif
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
       // malloc gives freed pages back). Linux's MADV_FREE is the same promise: the pages
       // are dropped when memory is short, and a write before that keeps them. It takes
       // private anonymous memory only, which is the only kind this is safe for.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
+#ifdef __APPLE__
+        uint64_t plo = (a[0] + vm::kPage - 1) & ~(vm::kPage - 1), phi = (a[0] + a[1]) & ~(vm::kPage - 1);
+        if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_FREE);
+#else
         uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
         if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
+#endif
       }
       return Sys::ok();
     }
@@ -1216,8 +1348,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(0);
-    case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
-    case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
+    case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(os::gettid()));
+    case B_getentropy: os::get_random(gp<void>(a[0]), a[1]); return Sys::ok();
     case B_gettimeofday: {
       struct timeval tv;
       gettimeofday(&tv, nullptr);
@@ -1226,11 +1358,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = os::mach_abs_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1269,7 +1397,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_sigsuspend: case B_sigsuspend_nocancel: {
       // No guest signals are delivered yet: the thread waits for good (dispatch_main).
       static uint32_t never = 0;
-      while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+      while (true) os::futex(&never, FUTEX_WAIT_PRIVATE, 0);
     }
     case B_sigaction: case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
     case B___sigwait:
@@ -1362,7 +1490,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         int fd = static_cast<int>(args[0]);
         if (!args[1]) return Sys::fail(d::EINVAL_);
         const char* sc = gstr(args[1]);
-        int r = fsetxattr(fd, "user.com.apple.rootless", sc, strlen(sc), 0);
+        int r = os::xattr_fset(fd, "user.com.apple.rootless", sc, strlen(sc), 0);
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
         return Sys::ok();
       }
@@ -1384,7 +1512,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // given the legacy class when it registers (qos_class_main() is then
         // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
         // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull + vm::kGuestSlide;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit

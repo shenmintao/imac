@@ -2,6 +2,12 @@
 
 #include "isa_compat.h"
 
+#ifdef __APPLE__
+namespace idroid::isa_compat {
+void init() {}
+bool emulate(ucontext_t*) { return false; }
+}  // namespace idroid::isa_compat
+#else
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
@@ -232,3 +238,4 @@ bool emulate(ucontext_t* uc) {
 }
 
 }  // namespace idroid::isa_compat
+#endif

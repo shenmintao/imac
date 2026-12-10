@@ -4,7 +4,11 @@
 // (workq_kernreturn), each a host thread running guest code natively.
 #pragma once
 #include <cstdint>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 
 #include "trap.h"
 

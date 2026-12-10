@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "log.h"
+#include "os_compat.h"
 
 namespace idroid::hostlink {
 int g_port = kDefaultPort;
@@ -242,6 +243,7 @@ void* serve_client(void* arg) {
 
 void* listen_main(void*) {
   int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  os::set_cloexec(ls);
   int one = 1;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   sockaddr_in sa{};
@@ -256,7 +258,13 @@ void* listen_main(void*) {
   }
   logf("ikernel: panel link on 127.0.0.1:%d", g_port);
   while (true) {
+#ifdef __APPLE__
+    int fd = accept(ls, nullptr, nullptr);
+    os::set_cloexec(fd);
+    os::set_nosigpipe(fd);
+#else
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+#endif
     if (fd < 0) {
       if (errno == EINTR) continue;
       break;
@@ -283,6 +291,8 @@ void* audio_main(void* arg) {
   int ls = -1;
   if (g_port > 0) {
     ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    os::set_cloexec(ls);
+    os::set_nonblock(ls);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in sa{};
@@ -339,7 +349,13 @@ void* audio_main(void* arg) {
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
     if (fds[1].revents & POLLIN) {
+#ifdef __APPLE__
+      int fd = accept(ls, nullptr, nullptr);
+      os::set_cloexec(fd);
+      os::set_nosigpipe(fd);
+#else
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+#endif
       if (fd >= 0) {  // the newcomer is the client
         drop_client();
         int one = 1;
@@ -357,7 +373,7 @@ void* audio_main(void* arg) {
       }
       if (!format[0]) {
         uint32_t f[4] = {};
-        if (r == sizeof f) memcpy(f, record.data(), sizeof f);
+        if (static_cast<size_t>(r) >= sizeof f) memcpy(f, record.data(), sizeof f);
         if (f[0] != kAudioMagic || !f[1] || !f[2] || !f[3]) {
           logf("ikernel: audio link: the device's first write is not a format");
           break;
@@ -365,6 +381,9 @@ void* audio_main(void* arg) {
         memcpy(format, f, sizeof f);
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
+        if (static_cast<size_t>(r) > sizeof f && client >= 0 && client_has_format && out.size() <= may_lag) {
+          out.insert(out.end(), record.data() + sizeof f, record.data() + r);
+        }
       } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
         out.insert(out.end(), record.data(), record.data() + r);
       }
@@ -381,7 +400,15 @@ void* audio_main(void* arg) {
 int audio_open(bool cloexec) {
   // Records, so that a write is taken whole or not at all.
   int pair[2];
+#ifdef __APPLE__
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return -1;
+  os::set_cloexec(pair[0]);
+  os::set_cloexec(pair[1]);
+  os::set_nosigpipe(pair[0]);
+  os::set_nosigpipe(pair[1]);
+#else
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+#endif
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
   pthread_t t;

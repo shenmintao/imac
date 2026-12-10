@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "log.h"
+#include "os_compat.h"
 
 #include <sys/stat.h>
 
@@ -43,20 +44,19 @@ void log_program(const char* base) {
 void log_init() {
   // Its own open file description in append mode when stderr is a file: guests share
   // stdout/stderr's offset and may seek it (or write over the kernel's lines).
-  char link[64], path[512];
-  snprintf(link, sizeof link, "/proc/self/fd/2");
-  ssize_t n = readlink(link, path, sizeof path - 1);
+  char path[512];
   struct stat st;
-  if (n > 0 && fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
-    path[n] = 0;
+  if (os::fd_path(2, path, sizeof path) && fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
     int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (fd >= 0) {
-      dup3(fd, kLogFd, O_CLOEXEC);
+      dup2(fd, kLogFd);
+      os::set_cloexec(kLogFd);
       close(fd);
       return;
     }
   }
-  dup3(2, kLogFd, O_CLOEXEC);
+  dup2(2, kLogFd);
+  os::set_cloexec(kLogFd);
 }
 
 bool is_log_file(int fd, const char* path) {

@@ -4,7 +4,6 @@
 
 #include <cstdio>
 #include <fcntl.h>
-#include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -13,6 +12,7 @@
 #include <vector>
 
 #include "log.h"
+#include "os_compat.h"
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
@@ -165,11 +165,7 @@ class Reply {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-uint64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<uint64_t>(si.totalram) * si.mem_unit;
-}
+uint64_t memsize() { return os::total_ram(); }
 
 // host_info / host_statistics flavors, as integer_t arrays.
 uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
@@ -523,6 +519,37 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t lo = 0, hi = 0, off = 0;
       int prot = 0;
       bool shared = false;
+#ifdef __APPLE__
+      uint64_t cur = want < vm::kHeapZoneLo ? vm::kHeapZoneLo : want;
+      os::VmRegion reg{};
+      while (cur < vm::kGuestHi && os::vm_query_region(cur, vm::kGuestHi, &reg)) {
+        uint64_t a = reg.start, b2 = reg.start + reg.size;
+        cur = b2;
+        if (b2 <= want || reg.prot == PROT_NONE) continue;
+        uint64_t rlo = 0, rhi = 0;
+        for (int i = 0; i < vm::g_nheap_gaps; ++i) {
+          if (a < vm::g_heap_gaps[i].hi && b2 > vm::g_heap_gaps[i].lo) {
+            rlo = a < vm::g_heap_gaps[i].lo ? vm::g_heap_gaps[i].lo : a;
+            rhi = b2 > vm::g_heap_gaps[i].hi ? vm::g_heap_gaps[i].hi : b2;
+            break;
+          }
+        }
+        if (!rhi && a < vm::kGuestHi && b2 > vm::kGuestLo) {
+          rlo = a < vm::kGuestLo ? vm::kGuestLo : a;
+          rhi = b2 > vm::kGuestHi ? vm::kGuestHi : b2;
+        }
+        if (!rhi || rhi <= want) continue;
+        lo = rlo;
+        hi = rhi;
+        off = reg.offset;
+        prot = ((reg.prot & PROT_READ) ? 1 : 0) |
+               ((reg.prot & PROT_WRITE) ? 2 : 0) |
+               ((reg.prot & PROT_EXEC) ? 4 : 0);
+        prot = memobj::logical_prot(lo, prot);
+        shared = reg.is_shared;
+        break;
+      }
+#else
       int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
       if (fd >= 0) {
         static thread_local char text[1 << 16];
@@ -553,6 +580,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         }
         close(fd);
       }
+#endif
       if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
       ReplySpec sp;
       sp.ports.push_back(0);  // object_name: always null
@@ -602,11 +630,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (hp < 0 || !size || size > (64u << 20)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       static thread_local std::vector<uint8_t> buf;
       buf.assign(size, 0);
+#ifdef __APPLE__
+      if (hp != getpid() || !os::read_self_mem(addr, buf.data(), size)) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+#else
       struct iovec l{buf.data(), size}, rm{reinterpret_cast<void*>(addr), size};
       if (process_vm_readv(hp, &l, 1, &rm, 1, 0) != static_cast<ssize_t>(size)) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }
+#endif
       ReplySpec sp;
       sp.has_ool = true;
       sp.ool = buf.data();

@@ -8,16 +8,38 @@
 #include <poll.h>
 #include <dirent.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/un.h>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+extern "C" {
+ssize_t __getdirentries64(int fd, void* buf, size_t bufsize, off_t* position);
+int necp_open(int flags);
+int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id, size_t client_id_len,
+                       uint8_t* buffer, size_t buffer_size);
+int necp_match_policy(const uint8_t* parameters, size_t parameters_size, void* returned_result);
+int necp_session_open(int flags);
+int necp_session_action(int necp_fd, uint32_t action, uint8_t* in_buffer, size_t in_buffer_length,
+                        uint8_t* out_buffer, size_t out_buffer_length);
+ssize_t sendmsg_x(int s, const void* msgp, unsigned int cnt, int flags);
+ssize_t recvmsg_x(int s, void* msgp, unsigned int cnt, int flags);
+}
+#else
 #include <sys/eventfd.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -28,6 +50,7 @@
 #include "darwin.h"
 #include "log.h"
 #include "memobj.h"
+#include "os_compat.h"
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
@@ -45,6 +68,90 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+
+#ifdef __APPLE__
+// Translates a guest sockaddr for macOS host socket calls. Non-AF_UNIX addresses pass through
+// unchanged (Darwin iOS/macOS share identical sockaddr_in / sockaddr_in6 layouts). For AF_UNIX,
+// client connects to /var/run/mDNSResponder route to the macOS host's mDNSResponder for DNS,
+// while all other paths stay sandboxed inside the guest root.
+bool translate_sockaddr_in(const void* gaddr, socklen_t glen, bool allow_host_mdns,
+                           sockaddr_storage* out_buf, const sockaddr** out_ptr, socklen_t* out_len,
+                           int* err_out) {
+  if (!gaddr || glen < 2) {
+    *out_ptr = reinterpret_cast<const sockaddr*>(gaddr);
+    *out_len = glen;
+    return true;
+  }
+  const auto* sa = reinterpret_cast<const sockaddr*>(gaddr);
+  if (sa->sa_family != AF_UNIX) {
+    *out_ptr = sa;
+    *out_len = glen;
+    return true;
+  }
+  const auto* sun = reinterpret_cast<const sockaddr_un*>(gaddr);
+  const size_t hdr = offsetof(sockaddr_un, sun_path);
+  if (glen <= hdr) {
+    *out_ptr = sa;
+    *out_len = glen;
+    return true;
+  }
+  char gpath[sizeof(sun->sun_path) + 1];
+  size_t raw_len = glen - hdr;
+  if (raw_len > sizeof(sun->sun_path)) raw_len = sizeof(sun->sun_path);
+  memcpy(gpath, sun->sun_path, raw_len);
+  gpath[raw_len] = '\0';
+  if (gpath[0] == '\0') {
+    *out_ptr = sa;
+    *out_len = glen;
+    return true;
+  }
+  char hpath[path::kMax];
+  if (allow_host_mdns &&
+      (strcmp(gpath, "/var/run/mDNSResponder") == 0 ||
+       strcmp(gpath, "/private/var/run/mDNSResponder") == 0)) {
+    strcpy(hpath, "/var/run/mDNSResponder");
+  } else {
+    int e = path::resolve(gpath, false, hpath);
+    if (e != 0) {
+      *err_out = e;
+      return false;
+    }
+  }
+  size_t hlen = strlen(hpath);
+  if (hlen >= sizeof(sun->sun_path)) {
+    *err_out = d::ENAMETOOLONG_;
+    return false;
+  }
+  memset(out_buf, 0, sizeof(*out_buf));
+  auto* dst = reinterpret_cast<sockaddr_un*>(out_buf);
+  dst->sun_family = AF_UNIX;
+  memcpy(dst->sun_path, hpath, hlen + 1);
+  dst->sun_len = static_cast<uint8_t>(hdr + hlen + 1);
+  *out_ptr = reinterpret_cast<const sockaddr*>(out_buf);
+  *out_len = dst->sun_len;
+  return true;
+}
+
+void translate_sockaddr_out(void* gaddr, socklen_t* glen_ptr) {
+  if (!gaddr || !glen_ptr || *glen_ptr <= offsetof(sockaddr_un, sun_path)) return;
+  auto* sun = reinterpret_cast<sockaddr_un*>(gaddr);
+  if (sun->sun_family != AF_UNIX) return;
+  const char* root = path::root();
+  size_t rlen = path::root_len();
+  if (rlen == 0 || strncmp(sun->sun_path, root, rlen) != 0) return;
+  const char* rest = sun->sun_path + rlen;
+  size_t nlen = strlen(rest);
+  if (nlen == 0) {
+    sun->sun_path[0] = '/';
+    sun->sun_path[1] = '\0';
+    nlen = 1;
+  } else {
+    memmove(sun->sun_path, rest, nlen + 1);
+  }
+  sun->sun_len = static_cast<uint8_t>(offsetof(sockaddr_un, sun_path) + nlen + 1);
+  *glen_ptr = sun->sun_len;
+}
+#endif
 
 // ---- mounts ---------------------------------------------------------------------------
 
@@ -104,11 +211,8 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
 }
 
 int fd_guest_path(int fd, char* out) {
-  char proc[64], host_path[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
-  if (n <= 0) return d::EBADF_;
-  host_path[n] = 0;
+  char host_path[path::kMax];
+  if (!os::fd_path(fd, host_path, sizeof host_path)) return d::EBADF_;
   size_t rl = strlen(path::root());
   if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
   else strcpy(out, host_path);
@@ -195,6 +299,13 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
+#ifdef __APPLE__
+    char buf[1 << 16];
+    ssize_t r;
+    while ((r = read(in, buf, sizeof buf)) > 0)
+      if (write(out, buf, static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
+    if (r < 0) e = d::err(errno);
+#else
     static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
@@ -218,6 +329,7 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
         break;
       }
     }
+#endif
     close(in);
     close(out);
     if (e) { unlink(dst); return e; }
@@ -227,11 +339,11 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   if (!S_ISLNK(st.st_mode)) {
     // The firmware's own attributes (not the ones the mode and owner are kept in).
     char names[4096], value[8192];
-    ssize_t n = llistxattr(src, names, sizeof names);
+    ssize_t n = os::xattr_list(src, names, sizeof names, false);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
-      ssize_t v = lgetxattr(src, names + i, value, sizeof value);
-      if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
+      ssize_t v = os::xattr_get(src, names + i, value, sizeof value, false);
+      if (v >= 0) os::xattr_set(dst, names + i, value, static_cast<size_t>(v), 0, false);
     }
     uint32_t gperms = guest.st_mode & 07777;
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -328,10 +440,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x20: case 0x40: o.put64(st.st_ino); break;
       case 0x80: o.put64(vol_root ? 1 : 2); break;
       case 0x100: o.put32(0); break;
+#ifdef __APPLE__
+      case 0x200: ts(st.st_ctimespec); break;
+      case 0x400: ts(st.st_mtimespec); break;
+      case 0x800: ts(st.st_ctimespec); break;
+      case 0x1000: ts(st.st_atimespec); break;
+#else
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
       case 0x800: ts(st.st_ctim); break;
       case 0x1000: ts(st.st_atim); break;
+#endif
       case 0x2000: { struct timespec z{}; ts(z); break; }
       case 0x4000: { uint8_t z[32] = {}; o.put(z, 32); break; }
       case 0x8000: o.put32(st.st_uid); break;   // owner
@@ -345,7 +464,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x2000000: o.put64(st.st_ino); break;
       case 0x4000000: o.put64(vol_root ? 1 : 2); break;
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
+#ifdef __APPLE__
+      case 0x10000000: ts(st.st_ctimespec); break;
+#else
       case 0x10000000: ts(st.st_ctim); break;
+#endif
       case 0x20000000: break;  // placed first, above
       // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
       // Nothing here is encrypted per class; a file whose class reads as unset (0) fails
@@ -473,11 +596,8 @@ int32_t volume_dev(const char* host_path) {
 }
 
 int32_t volume_dev(int fd) {
-  char proc[64], host_path[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
-  if (n <= 0) return -1;
-  host_path[n] = 0;
+  char host_path[path::kMax];
+  if (!os::fd_path(fd, host_path, sizeof host_path)) return -1;
   return volume_dev(host_path);
 }
 
@@ -556,10 +676,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
+#ifdef __APPLE__
+      if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      *out = host(fl ? renameatx_np(AT_FDCWD, hp, AT_FDCWD, hp2, fl) : rename(hp, hp2));
+#else
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+#endif
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -677,11 +802,26 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
-    case B_socket: {
+    case B_socket:
+#ifdef __APPLE__
+    case B_socket_delegate:
+#endif
+    {
       // Only the kernel event socket (PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT): a descriptor
       // that never has an event to read. configd's KernelEventMonitor needs it to exist.
       if (static_cast<int>(a[0]) == 32 && static_cast<int>(a[2]) == 1) {
+#ifdef __APPLE__
+        int pfd[2];
+        if (pipe(pfd) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+        os::set_cloexec(pfd[0]);
+        os::set_nonblock(pfd[0]);
+        int keep = fcntl(pfd[1], F_DUPFD_CLOEXEC, 900);
+        close(pfd[1]);
+        if (keep < 0) { close(pfd[0]); *out = Sys::fail(d::EMFILE_); return true; }
+        *out = Sys::ok(static_cast<uint64_t>(pfd[0]));
+#else
         *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+#endif
         return true;
       }
       if (static_cast<int>(a[0]) == 32 && static_cast<int>(a[2]) == 2) {
@@ -690,6 +830,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         // guest's way, is never read: connects and sends succeed, nothing ever arrives.
         int fds[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+        os::set_cloexec(fds[0]);
+        os::set_cloexec(fds[1]);
+        os::set_nosigpipe(fds[0]);
         int keep = fcntl(fds[1], F_DUPFD_CLOEXEC, 900);
         close(fds[1]);
         if (keep < 0) { close(fds[0]); *out = Sys::fail(d::EMFILE_); return true; }
@@ -697,33 +840,291 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(static_cast<uint64_t>(fds[0]));
         return true;
       }
+#ifdef __APPLE__
+      {
+        int dom = static_cast<int>(a[0]);
+        int type = static_cast<int>(a[1]);
+        int proto = static_cast<int>(a[2]);
+        if (dom == AF_INET || dom == AF_INET6 || dom == AF_UNIX || dom == AF_ROUTE) {
+          *out = host(::socket(dom, type, proto));
+          return true;
+        }
+      }
+#endif
       ILOG(kMissing, "socket domain %d type %d protocol %d", static_cast<int>(a[0]), static_cast<int>(a[1]),
            static_cast<int>(a[2]));
       *out = Sys::fail(d::EAFNOSUPPORT_);
       return true;
     }
     case B_connect: case B_connect_nocancel: {
-      // (fd, sockaddr*, len): only to a kernel control (sockaddr_ctl, AF_SYSTEM).
+      // (fd, sockaddr*, len)
       uint8_t family = a[1] ? gp<uint8_t>(a[1])[1] : 0;
       if (family == 32) { *out = Sys::ok(); return true; }
+#ifdef __APPLE__
+      sockaddr_storage buf;
+      const sockaddr* sap = nullptr;
+      socklen_t salen = 0;
+      int te = 0;
+      if (!translate_sockaddr_in(gp<void>(a[1]), static_cast<socklen_t>(a[2]), true,
+                                 &buf, &sap, &salen, &te)) {
+        *out = Sys::fail(te);
+        return true;
+      }
+      *out = host(::connect(static_cast<int>(a[0]), sap, salen));
+      return true;
+#else
       ILOG(kMissing, "connect family %d", family);
       *out = Sys::fail(d::EAFNOSUPPORT_);
       return true;
+#endif
     }
-    case B_sendto: case B_sendto_nocancel:  // (fd, buf, len, flags, to, tolen): connected sockets only
-      *out = host(send(static_cast<int>(a[0]), gp<void>(a[1]), a[2], MSG_NOSIGNAL | MSG_DONTWAIT));
+#ifdef __APPLE__
+    case B_connectx: {
+      // (fd, sa_endpoints_t*, associd, flags, iov, iovcnt, len*, connid*)
+      const auto* gep = gp<sa_endpoints_t>(a[1]);
+      sa_endpoints_t ep{};
+      sockaddr_storage sbuf, dbuf;
+      if (gep) {
+        ep = *gep;
+        int te = 0;
+        if (ep.sae_srcaddr && ep.sae_srcaddrlen >= 2) {
+          const sockaddr* p = nullptr;
+          socklen_t l = 0;
+          if (!translate_sockaddr_in(ep.sae_srcaddr, ep.sae_srcaddrlen, false, &sbuf, &p, &l, &te)) {
+            *out = Sys::fail(te);
+            return true;
+          }
+          ep.sae_srcaddr = p;
+          ep.sae_srcaddrlen = l;
+        }
+        if (ep.sae_dstaddr && ep.sae_dstaddrlen >= 2) {
+          const sockaddr* p = nullptr;
+          socklen_t l = 0;
+          if (!translate_sockaddr_in(ep.sae_dstaddr, ep.sae_dstaddrlen, true, &dbuf, &p, &l, &te)) {
+            *out = Sys::fail(te);
+            return true;
+          }
+          ep.sae_dstaddr = p;
+          ep.sae_dstaddrlen = l;
+        }
+      }
+      int r = ::connectx(static_cast<int>(a[0]), gep ? &ep : nullptr,
+                         static_cast<sae_associd_t>(a[2]), static_cast<unsigned int>(a[3]),
+                         gp<const iovec>(a[4]), static_cast<unsigned int>(a[5]),
+                         gp<size_t>(a[6]), gp<sae_connid_t>(a[7]));
+      *out = host(r);
       return true;
+    }
+    case B_disconnectx:
+      *out = host(::disconnectx(static_cast<int>(a[0]), static_cast<sae_associd_t>(a[1]),
+                                static_cast<sae_connid_t>(a[2])));
+      return true;
+    case B_bind: {
+      sockaddr_storage buf;
+      const sockaddr* sap = nullptr;
+      socklen_t salen = 0;
+      int te = 0;
+      if (!translate_sockaddr_in(gp<void>(a[1]), static_cast<socklen_t>(a[2]), false,
+                                 &buf, &sap, &salen, &te)) {
+        *out = Sys::fail(te);
+        return true;
+      }
+      *out = host(::bind(static_cast<int>(a[0]), sap, salen));
+      return true;
+    }
+    case B_listen:
+      *out = host(::listen(static_cast<int>(a[0]), static_cast<int>(a[1])));
+      return true;
+    case B_accept: case B_accept_nocancel: {
+      socklen_t* lp = gp<socklen_t>(a[2]);
+      int r = ::accept(static_cast<int>(a[0]), gp<sockaddr>(a[1]), lp);
+      if (r >= 0) translate_sockaddr_out(gp<void>(a[1]), lp);
+      *out = host(r);
+      return true;
+    }
+    case B_getsockname: {
+      socklen_t* lp = gp<socklen_t>(a[2]);
+      int r = ::getsockname(static_cast<int>(a[0]), gp<sockaddr>(a[1]), lp);
+      if (r == 0) translate_sockaddr_out(gp<void>(a[1]), lp);
+      *out = host(r);
+      return true;
+    }
+    case B_getpeername: {
+      socklen_t* lp = gp<socklen_t>(a[2]);
+      int r = ::getpeername(static_cast<int>(a[0]), gp<sockaddr>(a[1]), lp);
+      if (r == 0) translate_sockaddr_out(gp<void>(a[1]), lp);
+      *out = host(r);
+      return true;
+    }
+    case B_shutdown:
+      *out = host(::shutdown(static_cast<int>(a[0]), static_cast<int>(a[1])));
+      return true;
+    case B_sendmsg: case B_sendmsg_nocancel: {
+      const auto* gmsg = gp<const msghdr>(a[1]);
+      if (!gmsg) { *out = Sys::fail(d::EFAULT_); return true; }
+      msghdr m = *gmsg;
+      sockaddr_storage buf;
+      if (m.msg_name && m.msg_namelen >= 2) {
+        const sockaddr* sap = nullptr;
+        socklen_t salen = 0;
+        int te = 0;
+        if (!translate_sockaddr_in(m.msg_name, m.msg_namelen, true, &buf, &sap, &salen, &te)) {
+          *out = Sys::fail(te);
+          return true;
+        }
+        m.msg_name = const_cast<sockaddr*>(sap);
+        m.msg_namelen = salen;
+      }
+      *out = host(::sendmsg(static_cast<int>(a[0]), &m, static_cast<int>(a[2])));
+      return true;
+    }
+    case B_recvmsg: case B_recvmsg_nocancel: {
+      auto* gmsg = gp<msghdr>(a[1]);
+      ssize_t r = ::recvmsg(static_cast<int>(a[0]), gmsg, static_cast<int>(a[2]));
+      if (r >= 0 && gmsg && gmsg->msg_name) {
+        socklen_t nl = gmsg->msg_namelen;
+        translate_sockaddr_out(gmsg->msg_name, &nl);
+        gmsg->msg_namelen = nl;
+      }
+      *out = host(r);
+      return true;
+    }
+    case B_sendmsg_x:
+      *out = host(::sendmsg_x(static_cast<int>(a[0]), gp<const void>(a[1]),
+                              static_cast<unsigned int>(a[2]), static_cast<int>(a[3])));
+      return true;
+    case B_recvmsg_x:
+      *out = host(::recvmsg_x(static_cast<int>(a[0]), gp<void>(a[1]),
+                              static_cast<unsigned int>(a[2]), static_cast<int>(a[3])));
+      return true;
+    case B_necp_open:
+      *out = host(::necp_open(static_cast<int>(a[0])));
+      return true;
+    case B_necp_client_action: {
+      uint32_t act = static_cast<uint32_t>(a[1]);
+      int fd = static_cast<int>(a[0]);
+      int r = ::necp_client_action(fd, act,
+                                   gp<uint8_t>(a[2]), static_cast<size_t>(a[3]),
+                                   gp<uint8_t>(a[4]), static_cast<size_t>(a[5]));
+      if (r < 0 && errno == EFAULT && a[4] && a[5] && memobj::prepare_write(a[4], a[5])) {
+        r = ::necp_client_action(fd, act,
+                                 gp<uint8_t>(a[2]), static_cast<size_t>(a[3]),
+                                 gp<uint8_t>(a[4]), static_cast<size_t>(a[5]));
+      }
+      // Strip Skywalk userspace-networking agent TLVs (types 6 & 9) from COPY_RESULT (4) and
+      // COPY_UPDATED_RESULT (16) so iOS Network.framework uses standard BSD sockets instead of
+      // Skywalk __channel_open kernel shared-memory rings.
+      if (r > 0 && (act == 4 || act == 16) && a[4]) {
+        uint8_t* buf = gp<uint8_t>(a[4]);
+        size_t total = static_cast<size_t>(r);
+        size_t in_off = 0, out_off = 0;
+        while (in_off + 5 <= total) {
+          uint8_t t = buf[in_off];
+          uint32_t l = 0;
+          memcpy(&l, buf + in_off + 1, 4);
+          if (5u + l > total - in_off) break;
+          bool drop = false;
+          if ((t == 6 && l >= 20) || (t == 9 && l >= 24)) {
+            uint8_t uuid[16];
+            memcpy(uuid, buf + in_off + 5 + l - 16, 16);
+            uint8_t agent[1024];
+            memset(agent, 0, sizeof agent);
+            if (::necp_client_action(fd, 8, uuid, 16, agent, sizeof agent) == 0 &&
+                strncmp(reinterpret_cast<const char*>(agent + 16), "Skywalk", 32) == 0) {
+              drop = true;
+            }
+          }
+          if (!drop) {
+            if (out_off != in_off) memmove(buf + out_off, buf + in_off, 5u + l);
+            out_off += 5u + l;
+          }
+          in_off += 5u + l;
+        }
+        if (in_off < total) {
+          size_t rem = total - in_off;
+          if (out_off != in_off) memmove(buf + out_off, buf + in_off, rem);
+          out_off += rem;
+        }
+        r = static_cast<int>(out_off);
+      }
+      *out = host(r);
+      return true;
+    }
+    case B_necp_match_policy:
+      *out = host(::necp_match_policy(gp<const uint8_t>(a[0]), static_cast<size_t>(a[1]),
+                                      gp<void>(a[2])));
+      return true;
+    case B_necp_session_open:
+      *out = host(::necp_session_open(static_cast<int>(a[0])));
+      return true;
+    case B_necp_session_action:
+      *out = host(::necp_session_action(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]),
+                                        gp<uint8_t>(a[2]), static_cast<size_t>(a[3]),
+                                        gp<uint8_t>(a[4]), static_cast<size_t>(a[5])));
+      return true;
+    case B_change_fdguard_np:
+      if (a[5]) { uint32_t fl = 0; memcpy(gp<void>(a[5]), &fl, 4); }
+      *out = Sys::ok();
+      return true;
+#endif
+    case B_sendto: case B_sendto_nocancel: {  // (fd, buf, len, flags, to, tolen)
+#ifdef __APPLE__
+      sockaddr_storage buf;
+      const sockaddr* sap = nullptr;
+      socklen_t salen = 0;
+      int te = 0;
+      if (a[4] && a[5]) {
+        if (!translate_sockaddr_in(gp<void>(a[4]), static_cast<socklen_t>(a[5]), true,
+                                   &buf, &sap, &salen, &te)) {
+          *out = Sys::fail(te);
+          return true;
+        }
+      }
+      *out = host(::sendto(static_cast<int>(a[0]), gp<const void>(a[1]), a[2],
+                           static_cast<int>(a[3]), sap, salen));
+#else
+      *out = host(send(static_cast<int>(a[0]), gp<void>(a[1]), a[2], MSG_NOSIGNAL | MSG_DONTWAIT));
+#endif
+      return true;
+    }
     case B_recvfrom: case B_recvfrom_nocancel: {  // (fd, buf, len, flags, from, fromlen*)
+#ifdef __APPLE__
+      socklen_t* lp = gp<socklen_t>(a[5]);
+      ssize_t r = ::recvfrom(static_cast<int>(a[0]), gp<void>(a[1]), a[2],
+                             static_cast<int>(a[3]), gp<sockaddr>(a[4]), lp);
+      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
+        r = ::recvfrom(static_cast<int>(a[0]), gp<void>(a[1]), a[2],
+                       static_cast<int>(a[3]), gp<sockaddr>(a[4]), lp);
+      if (r >= 0) translate_sockaddr_out(gp<void>(a[4]), lp);
+      *out = host(r);
+#else
       int rflags = (a[3] & 0x80) ? MSG_DONTWAIT : 0;
       ssize_t r = recv(static_cast<int>(a[0]), gp<void>(a[1]), a[2], rflags);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = recv(static_cast<int>(a[0]), gp<void>(a[1]), a[2], rflags);
       *out = host(r);
       if (a[5]) memset(gp<void>(a[5]), 0, 4);
+#endif
       return true;
     }
     case B_getsockopt: {
-      // (fd, level, name, value, len*): zeroes of the size asked for.
+      // (fd, level, name, value, len*)
+#ifdef __APPLE__
+      socklen_t* lp = gp<socklen_t>(a[4]);
+      int r = ::getsockopt(static_cast<int>(a[0]), static_cast<int>(a[1]),
+                           static_cast<int>(a[2]), gp<void>(a[3]), lp);
+      if (r < 0 && errno == ENOTSOCK) {
+        // Inert PF_SYSTEM pipe fd: return zeroes as before.
+        uint32_t len = 0;
+        if (lp) len = *lp;
+        if (len > 4096) len = 4096;
+        if (a[3] && len) memset(gp<void>(a[3]), 0, len);
+        *out = Sys::ok();
+        return true;
+      }
+      *out = host(r);
+      return true;
+#else
       uint32_t len = 0;
       if (a[4]) memcpy(&len, gp<void>(a[4]), 4);
       if (len > 4096) len = 4096;
@@ -731,14 +1132,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ILOG(kMissing, "getsockopt level %d name %#x: zeroes", static_cast<int>(a[1]), static_cast<int>(a[2]));
       *out = Sys::ok();
       return true;
+#endif
     }
-    case B_setsockopt:
-      // (fd, level, name, value, len). The only sockets are host socketpairs and the
-      // event descriptor: SOL_SOCKET options (buffer sizes, NOSIGPIPE, ...) are advisory.
+    case B_setsockopt: {
+      // (fd, level, name, value, len)
+#ifdef __APPLE__
+      int r = ::setsockopt(static_cast<int>(a[0]), static_cast<int>(a[1]),
+                           static_cast<int>(a[2]), gp<const void>(a[3]),
+                           static_cast<socklen_t>(a[4]));
+      if (r < 0 && (errno == ENOTSOCK || errno == EPERM || errno == EACCES)) {
+        // Inert PF_SYSTEM pipe fd or Apple-entitlement-only socket metadata (SO_DELEGATED, etc.).
+        if (errno != ENOTSOCK)
+          ILOG(kMissing, "setsockopt level %d name %#x: errno %d ignored",
+               static_cast<int>(a[1]), static_cast<int>(a[2]), errno);
+        *out = Sys::ok();
+        return true;
+      }
+      *out = host(r);
+      return true;
+#else
       if (static_cast<int>(a[1]) != 0xffff)
         ILOG(kMissing, "setsockopt level %d name %#x", static_cast<int>(a[1]), static_cast<int>(a[2]));
       *out = Sys::ok();
       return true;
+#endif
+    }
     case B_poll: case B_poll_nocancel: {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
@@ -882,7 +1300,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint32_t v = static_cast<uint32_t>(a[3]);
           bool ok = pwrite(fd, &v, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
           // (Not link(): Android's policy forbids hard links here.)
+#ifdef __APPLE__
+          if (!ok || renameatx_np(AT_FDCWD, tmp, AT_FDCWD, hp, RENAME_EXCL) != 0) {
+#else
           if (!ok || syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, hp, 1 /*RENAME_NOREPLACE*/) != 0) {
+#endif
             close(fd);  // lost a race: the other one's is the semaphore
             unlink(tmp);
             fd = ok ? open(hp, O_RDWR | O_CLOEXEC) : -1;
@@ -930,6 +1352,86 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char dir_host[path::kMax];
       path::resolve(dir_guest, true, dir_host);
       uint64_t used = 0, count = 0;
+#ifdef __APPLE__
+      // On macOS APFS, __getdirentries64 leaves d_seekoff == 0 on every entry, so calling
+      // lseek(dfd, d_seekoff, SEEK_SET) rewinds the directory to 0 forever. Instead, buffer
+      // any unread names from the last __getdirentries64 batch keyed by (fd, dev, ino, pos).
+      struct DirBuf {
+        dev_t dev = 0;
+        ino_t ino = 0;
+        off_t pos = -1;
+        std::deque<std::string> pending;
+      };
+      static std::mutex g_dir_mu;
+      static std::map<int, DirBuf> g_dir_bufs;
+
+      struct stat dst {};
+      if (fstat(dfd, &dst) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      off_t cur_pos = lseek(dfd, 0, SEEK_CUR);
+      std::deque<std::string> pending;
+      {
+        std::lock_guard<std::mutex> lk(g_dir_mu);
+        auto it = g_dir_bufs.find(dfd);
+        if (it != g_dir_bufs.end()) {
+          if (it->second.dev == dst.st_dev && it->second.ino == dst.st_ino && it->second.pos == cur_pos) {
+            pending.swap(it->second.pending);
+          } else {
+            g_dir_bufs.erase(it);
+          }
+        }
+      }
+      uint8_t dbuf[4096];
+      bool full = false;
+      while (!full) {
+        if (pending.empty()) {
+          off_t basepos = 0;
+          ssize_t nb = __getdirentries64(dfd, dbuf, sizeof dbuf, &basepos);
+          if (nb <= 0) break;
+          cur_pos = lseek(dfd, 0, SEEK_CUR);
+          for (ssize_t i = 0; i < nb;) {
+            auto* de = reinterpret_cast<struct dirent*>(dbuf + i);
+            i += de->d_reclen;
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            pending.emplace_back(de->d_name);
+          }
+          continue;
+        }
+        while (!pending.empty()) {
+          const std::string& name = pending.front();
+          char ch[path::kMax], cg[path::kMax];
+          snprintf(ch, sizeof ch, "%s/%s", dir_host, name.c_str());
+          snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", name.c_str());
+          uint64_t left = a[3] - used;
+          alignas(8) uint8_t rec[8192];
+          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+          uint32_t len = 0;
+          memcpy(&len, rec, 4);
+          uint64_t adv = (len + 7) & ~7ull;
+          if (r.err || len < 4 || len > sizeof rec - 8) { pending.pop_front(); continue; }
+          if (adv > left) { full = true; break; }
+          memset(rec + len, 0, adv - len);
+          uint32_t l32 = static_cast<uint32_t>(adv);
+          memcpy(rec, &l32, 4);
+          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
+          used += adv;
+          ++count;
+          pending.pop_front();
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(g_dir_mu);
+        if (!pending.empty()) {
+          DirBuf& b = g_dir_bufs[dfd];
+          b.dev = dst.st_dev;
+          b.ino = dst.st_ino;
+          b.pos = cur_pos;
+          b.pending.swap(pending);
+        } else {
+          g_dir_bufs.erase(dfd);
+        }
+      }
+#else
       uint8_t dbuf[4096];
       while (true) {
         off_t pos = lseek(dfd, 0, SEEK_CUR);
@@ -938,8 +1440,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         bool full = false;
         for (long i = 0; i < nb;) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
+          off_t de_off = de->d_off;
           i += de->d_reclen;
-          if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+          if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de_off; continue; }
           char ch[path::kMax], cg[path::kMax];
           snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
           snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
@@ -954,7 +1457,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de_off; continue; }  // gone meanwhile
           if (adv > left) { full = true; break; }
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
@@ -962,11 +1465,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memcpy(gp<uint8_t>(a[2] + used), rec, adv);
           used += adv;
           ++count;
-          pos = de->d_off;
+          pos = de_off;
         }
         lseek(dfd, pos, SEEK_SET);
         if (full) break;
       }
+#endif
       *out = Sys::ok(count);
       return true;
     }
@@ -975,12 +1479,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+      if (n == B_fgetxattr) r = os::xattr_fget(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+        r = os::xattr_get(hp, nm, gp<void>(a[2]), a[3], !(a[5] & 1));
       }
+#ifdef __APPLE__
+      if (r < 0 && (errno == ENOATTR || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+#else
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+#endif
       *out = host(r);
       return true;
     }
@@ -988,10 +1496,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fsetxattr) r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
+      if (n == B_fsetxattr) r = os::xattr_fset(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
       else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        r = os::xattr_set(hp, nm, gp<void>(a[2]), a[3], 0, !(a[5] & 1));
       }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
@@ -1000,12 +1508,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fremovexattr) r = fremovexattr(static_cast<int>(a[0]), nm);
+      if (n == B_fremovexattr) r = os::xattr_fremove(static_cast<int>(a[0]), nm);
       else {
         if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
-        r = removexattr(hp, nm);
+        r = os::xattr_remove(hp, nm, true);
       }
+#ifdef __APPLE__
+      if (r < 0 && (errno == ENOATTR || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+#else
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+#endif
       *out = host(r);
       return true;
     }

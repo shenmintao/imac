@@ -25,6 +25,7 @@
 #include "iosurface.h"
 #include "ipc.h"
 #include "log.h"
+#include "os_compat.h"
 #include "path.h"
 #include "signals.h"
 #include "vm.h"
@@ -1038,10 +1039,7 @@ HidService* hid_service_for_page(uint32_t page) {
 }
 
 uint64_t mach_time_now() {
-  uint64_t t, off;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
+  return os::mach_abs_time();
 }
 
 // The mach time of a moment of the host's monotonic clock, for an input event that says
@@ -1054,8 +1052,7 @@ uint64_t mach_time_of(uint64_t host_ns) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-    uint64_t rate;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+    uint64_t rate = os::timebase_freq();
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
@@ -1069,8 +1066,7 @@ uint64_t mach_time_of(uint64_t host_ns) {
 // millisecond of the one before, and the longest gap. Lock held.
 void touches_note(uint64_t arrived, uint64_t stamped) {
   static uint64_t since = 0, moves = 0, last[2], close[2], longest[2];
-  uint64_t rate;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+  uint64_t rate = os::timebase_freq();
   const uint64_t at[2] = {arrived, stamped};
   if (moves && arrived - last[0] > rate / 4) moves = 0;  // another touch: its first sample has no gap
   if (!moves) since = arrived, close[0] = close[1] = longest[0] = longest[1] = 0;

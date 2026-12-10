@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -18,6 +17,7 @@
 
 #include "ipc.h"
 #include "log.h"
+#include "os_compat.h"
 #include "path.h"
 #include "proc.h"
 #include "shm.h"
@@ -40,7 +40,11 @@ struct Entry {
 
 constexpr int kEntries = 4096;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
+#ifdef __APPLE__
+constexpr uint64_t kHostPage = 16384;
+#else
 constexpr uint64_t kHostPage = 4096;
+#endif
 
 struct Table {
   shm::Lock lock;
@@ -175,6 +179,21 @@ void free_entry(int i) {
 
 // Frees the entries that no port names and no process maps. Lock held.
 void collect() {
+#ifdef __APPLE__
+  // Without /proc/<pid>/maps across processes, reclaim entries whose owner process has exited
+  // and no port holds a reference to them.
+  int freed = 0;
+  for (int i = 1; i < kEntries; ++i) {
+    if (g->entries[i].used && __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 &&
+        !os::process_alive(g->entries[i].owner)) {
+      free_entry(i);
+      ++freed;
+    }
+  }
+  g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
+  if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
+  ILOG(kVm, "memory entries: %d freed, %d in use", freed, g->used);
+#else
   static bool mapped[kEntries];
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
@@ -227,6 +246,7 @@ void collect() {
   g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
   if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, g->used, complete ? "" : " (a process could not be read)");
+#endif
 }
 
 // One more port names entry i. False if there is no such entry (any more).
@@ -280,6 +300,29 @@ int new_backing(uint64_t len, int* index, bool immutable) {
 // Copy readable spans in bulk. The caller decides which faults leave zero-filled pages.
 template <typename Fault>
 int read_guest_bytes(void* dst, uint64_t src, uint64_t len, Fault fault) {
+#ifdef __APPLE__
+  uint64_t off = 0;
+  while (off < len) {
+    uint64_t rem = len - off;
+    size_t got = os::read_self_mem_partial(src + off, static_cast<uint8_t*>(dst) + off, rem);
+    if (got > 0) {
+      off += got;
+      continue;
+    }
+    // Try a single page if bulk failed partway through
+    uint64_t step = std::min(rem, kHostPage - ((src + off) & (kHostPage - 1)));
+    if (step < rem) {
+      got = os::read_self_mem_partial(src + off, static_cast<uint8_t*>(dst) + off, step);
+      if (got > 0) {
+        off += got;
+        continue;
+      }
+    }
+    if (int r = fault(src + off, EFAULT); r) return r;
+    off += step;
+  }
+  return 0;
+#else
   const pid_t self = getpid();
   uint64_t off = 0;
   while (off < len) {
@@ -295,6 +338,7 @@ int read_guest_bytes(void* dst, uint64_t src, uint64_t len, Fault fault) {
     off += std::min(len - off, kHostPage - (off & (kHostPage - 1)));
   }
   return 0;
+#endif
 }
 
 void safe_copy_from_guest(void* dst, uint64_t src, uint64_t len, int log_idx) {
@@ -310,15 +354,26 @@ struct MapInfo {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
+  bool is_file;
   char path[path::kMax];
 };
 
+#ifndef __APPLE__
 thread_local char g_maps_chunk[64 << 10];
 thread_local char g_maps_line[1024];
+#endif
 
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit) {
+#ifdef __APPLE__
+  uint64_t cur = addr;
+  os::VmRegion reg{};
+  while (cur < vm::kGuestHi && os::vm_query_region(cur, vm::kGuestHi, &reg)) {
+    if (!visit(reg.start, reg.start + reg.size, reg.offset, reg.prot, reg.is_shared, reg.is_file, "")) break;
+    cur = reg.start + reg.size;
+  }
+#else
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   size_t ll = 0;
@@ -335,7 +390,9 @@ void visit_maps(uint64_t addr, Visit visit) {
     if (hi <= addr) return;
     int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
                (perms[2] == 'x' ? PROT_EXEC : 0);
-    done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
+    const char* p = g_maps_line + pos;
+    while (*p == ' ') ++p;
+    done = !visit(lo, hi, off, prot, perms[3] == 's', p[0] == '/', p);
   };
   while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
     for (ssize_t i = 0; i < got && !done; ++i) {
@@ -348,17 +405,19 @@ void visit_maps(uint64_t addr, Visit visit) {
   }
   if (!done && ll > 0) parse_line();
   close(fd);
+#endif
 }
 
 bool map_info(uint64_t addr, MapInfo* out) {
   bool found = false;
-  visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char* p) {
+  visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, bool is_file, const char* p) {
     if (lo <= addr) {
       out->lo = lo;
       out->hi = hi;
       out->offset = off;
       out->prot = prot;
       out->shared = shared;
+      out->is_file = is_file;
       while (*p == ' ') ++p;
       snprintf(out->path, sizeof out->path, "%s", p);
       found = true;
@@ -420,7 +479,7 @@ int classify_copy_target(uint64_t dst, uint64_t size, CopyTarget* target) {
 
   uint64_t addr = dst, end = dst + size;
   int kr = 1;  // KERN_INVALID_ADDRESS if no mapping covers the next byte
-  visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int prot, bool shared, const char*) {
+  visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int prot, bool shared, bool, const char*) {
     if (lo > addr) return false;
     if (addr == dst && end <= hi) {
       *target = shared ? CopyTarget::kBytes : CopyTarget::kSnapshot;
@@ -454,7 +513,7 @@ int stage_split_source(void* bytes, uint64_t src, uint64_t size) {
     if (!map_info(addr, &mi)) return 1;
     if (!(mi.prot & PROT_READ)) return mapping_access_failure(addr, mi.prot);
     // Retain the existing zero-fill for faults within readable file mappings, including EOF.
-    if (mi.path[0] != '/') return 1;
+    if (!mi.is_file && mi.path[0] != '/') return 1;
     file_end = mi.hi;
     return 0;
   });
@@ -473,6 +532,15 @@ int copy_split_destination(uint64_t src, uint64_t size, uint64_t dst) {
   }
   prepare_write(dst, size);
   // A writable VMA can still fault if its backing file no longer covers the range.
+#ifdef __APPLE__
+  uint64_t off = 0;
+  while (off < size) {
+    size_t got = os::read_self_mem_partial(reinterpret_cast<uint64_t>(bytes + off),
+                                           reinterpret_cast<void*>(dst + off), size - off);
+    if (got == 0) break;
+    off += got;
+  }
+#else
   const pid_t self = getpid();
   uint64_t off = 0;
   while (off < size) {
@@ -482,6 +550,7 @@ int copy_split_destination(uint64_t src, uint64_t size, uint64_t dst) {
     if (got <= 0) break;
     off += static_cast<uint64_t>(got);
   }
+#endif
   munmap(bytes, size);
   return off == size ? 0 : 1;  // KERN_INVALID_ADDRESS if the destination faults
 }
@@ -972,7 +1041,7 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     }
     const uint64_t n = (mi.hi < start + len ? mi.hi : start + len) - p;
     if (!mi.shared) {
-      const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
+      const bool anonymous = !mi.is_file && (mi.path[0] == 0 || mi.path[0] == '[');
       if (!anonymous || (mi.prot & PROT_EXEC) || !vm::make_shareable(p, n, mi.prot)) return false;
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;

@@ -9,7 +9,7 @@
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
 #include <cstdint>
-#include <ucontext.h>
+#include "os_compat.h"
 
 namespace idroid {
 struct ThreadHost;
@@ -20,7 +20,7 @@ namespace idroid::trap {
 struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
-  uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
+  uint64_t* x() { return os::uc_regs(uc); }
 };
 
 // A BSD result: err == 0 -> v0 (and v1 for the calls that return two values).

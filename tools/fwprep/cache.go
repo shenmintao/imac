@@ -95,13 +95,13 @@ func plainMappings(b []byte) []mapping {
 	return out
 }
 
-func applySlideV5(b []byte, m mapping) (int, error) {
+func applySlideV5(b []byte, m mapping, slide uint64) (int, error) {
 	s := b[m.sfoff:]
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
-	valueAdd := le.Uint64(s[16:])
+	valueAdd := le.Uint64(s[16:]) + slide
 	fixed := 0
 	for page := uint32(0); page < count; page++ {
 		start := le.Uint16(s[24+page*2:])
@@ -334,13 +334,16 @@ func applyCodePatches(b []byte) (int, error) {
 
 // Options are the host-dependent parts of the preparation.
 type Options struct {
-	Ldar bool // LDAPR to LDAR: for a host without RCpc
+	Ldar         bool   // LDAPR to LDAR: for a host without RCpc
+	Slide        uint64 // shared cache slide (0x8000000000 on native Apple Silicon macOS)
+	NativeDarwin bool   // keep native TPIDRRO_EL0 and PAuth instructions (Apple Silicon macOS)
 }
 
-// HostOptions are the options for the machine fwprep runs on (the phone, when the app
-// installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
-// defaults, which suit a host with every feature.
+// HostOptions are the options for the machine fwprep runs on.
 func HostOptions() Options {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		return Options{Slide: 0x8000000000, NativeDarwin: true}
+	}
 	return Options{Ldar: runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC)}
 }
 
@@ -423,14 +426,16 @@ func prepareCacheFile(path string, o Options) error {
 			if m.sfsize == 0 {
 				continue
 			}
-			if _, err := applySlideV5(b, m); err != nil {
+			if _, err := applySlideV5(b, m, o.Slide); err != nil {
 				return err
 			}
 		}
-		for _, m := range plainMappings(b) {
-			if m.initp&4 != 0 {
-				rewriteTpidrro(b, m)
-				rewriteCode(b, m, o)
+		if !o.NativeDarwin {
+			for _, m := range plainMappings(b) {
+				if m.initp&4 != 0 {
+					rewriteTpidrro(b, m)
+					rewriteCode(b, m, o)
+				}
 			}
 		}
 		_, err := applyCodePatches(b)
@@ -519,6 +524,8 @@ func cacheCmd(args []string) error {
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.Uint64Var(&o.Slide, "slide", o.Slide, "shared cache slide to bake into slide info v5 pointers")
+	fl.BoolVar(&o.NativeDarwin, "native-darwin", o.NativeDarwin, "keep native TPIDRRO_EL0 and PAuth instructions (macOS Apple Silicon)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

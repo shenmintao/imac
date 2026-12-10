@@ -5,7 +5,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,6 +18,7 @@
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
+#include "os_compat.h"
 #include "path.h"
 #include "signals.h"
 #include "trap.h"
@@ -55,6 +55,21 @@ vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
 bool g_cache_overflow = false;
+#ifdef __APPLE__
+uint32_t g_cache_fast_svc_sites = 0;
+
+bool pread_all(int fd, void* dst, size_t len, off_t off) {
+  auto* p = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, p + done, len - done, off + static_cast<off_t>(done));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+#endif
 
 template <typename T>
 T rd(const uint8_t* p) {
@@ -93,14 +108,34 @@ void map_cache_file(const char* host_path, bool first) {
   for (uint32_t i = 0; i < mcount; ++i) {
     uint8_t m[32];
     if (pread(fd, m, sizeof m, moff + i * 32) != sizeof m) fatal("short read %s", host_path);
-    CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
+    CacheMapping cm{rd<uint64_t>(m) + vm::kGuestSlide, rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
                     rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
     // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
     // mprotect when it must. TPRO hardware is not there: dyld is told so (no
     // dyld_hw_tpro in apple[]).
+#ifdef __APPLE__
+    void* r = MAP_FAILED;
+    if (cm.init_prot & 4) {
+      // Apple Silicon macOS refuses mmap(PROT_EXEC) on unsigned files; read executable segments
+      // into anonymous memory once before fork so all forked children share physical pages.
+      r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (r != MAP_FAILED) {
+        if (!pread_all(fd, r, cm.size, static_cast<off_t>(cm.file_off)))
+          fatal("pread %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
+        os::clear_icache(r, cm.size);
+        if (mprotect(r, cm.size, to_host_prot(cm.init_prot)) != 0)
+          fatal("mprotect RX %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
+      }
+    } else {
+      r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
+               MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
+    }
+#else
     void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
+#endif
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
@@ -133,8 +168,8 @@ void map_cache_file(const char* host_path, bool first) {
   if (first) {
     memcpy(g_cache.uuid, hdr + 0x58, 16);
     // dyldInCacheMH / dyldInCacheEntry (dyld_cache_header offsets 0x78/0x80, dyld-1378)
-    g_cache.dyld_mh = rd<uint64_t>(hdr + 0x78);
-    g_cache.dyld_entry = rd<uint64_t>(hdr + 0x80);
+    g_cache.dyld_mh = rd<uint64_t>(hdr + 0x78) + vm::kGuestSlide;
+    g_cache.dyld_entry = rd<uint64_t>(hdr + 0x80) + vm::kGuestSlide;
     g_cache.size = rd<uint64_t>(hdr + 0xE8);  // sharedRegionSize
     g_cache.dynamic_offset = rd<uint64_t>(hdr + 0x1F0);
     g_cache.dynamic_size = rd<uint64_t>(hdr + 0x1F8);
@@ -185,9 +220,9 @@ void make_dynamic_region(const char* guest_dir) {
 void restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
   static const Word kWords[] = {
-      {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
-      {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
-      {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
+      {0x184301BB4 + vm::kGuestSlide, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
+      {0x1846BA540 + vm::kGuestSlide, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
+      {0x1846BA544 + vm::kGuestSlide, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
   };
   for (const Word& w : kWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
@@ -202,6 +237,7 @@ void restore_metal_compositor() {
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
+constexpr uint32_t kSvcBrkInsn = 0xD420FA40u;        // brk #0x7d2 (macOS SIGTRAP fallback)
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
 constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
@@ -253,6 +289,38 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) {
 //   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
 bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
   if (sites.empty() || sites.size() > 65535) return false;
+#ifdef __APPLE__
+  uint64_t need = 0x20 + sites.size() * 16;
+  if (need > tramp_len) return false;
+  void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) return false;
+  auto* w = reinterpret_cast<uint32_t*>(tramp);
+  // +0x00: ldr x17, [pc, #8]; br x17; .quad &idroid_fast_svc_entry (zero x18 usage: XNU zeroes x18 on preemption)
+  w[0] = 0x58000051u;  // ldr x17, +8
+  w[1] = 0xD61F0220u;  // br x17
+  uint64_t host_entry = reinterpret_cast<uint64_t>(&idroid_fast_svc_entry);
+  memcpy(reinterpret_cast<void*>(tramp + 0x08), &host_entry, 8);
+  for (size_t i = 0; i < sites.size(); ++i) {
+    uint32_t gidx = fast_svc_alloc_site(sites[i] + 4);
+    uint64_t t_addr = tramp + 0x20 + i * 16;
+    uint32_t* tw = reinterpret_cast<uint32_t*>(t_addr);
+    tw[0] = 0x2A1003F0u;                                // mov w16, w16 (zero-extend 32->64)
+    tw[1] = 0xF2C00010u | ((gidx & 0xFFFFu) << 5);      // movk x16, #gidx, lsl #32
+    if (!encode_b(t_addr + 8, tramp, &tw[2])) {
+      munmap(mem, tramp_len);
+      return false;
+    }
+    tw[3] = 0xD503201Fu;  // nop
+  }
+  os::clear_icache(mem, tramp_len);
+  if (mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
+    munmap(mem, tramp_len);
+    return false;
+  }
+  vm::mark(tramp, tramp_len, true);
+  return true;
+#else
   uint64_t pc_table_off = 0x20 + sites.size() * 16;
   uint64_t need = pc_table_off + sites.size() * 8;
   if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
@@ -298,6 +366,7 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   }
   vm::mark(tramp, tramp_len, true);
   return true;
+#endif
 }
 
 void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
@@ -336,18 +405,31 @@ void patch_shared_cache_fast_svc() {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+#ifdef __APPLE__
+    // On macOS there is no seccomp: rewrite EVERY svc #0x80 across all cache images that have them.
+    // TPIDR_EL0 and TPIDRRO_EL0 work natively in hardware, so no tpidr rewrites are needed.
+    bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/usr/lib/liboah.dylib") == 0 ||
+                   strcmp(name, "/usr/lib/libRosetta.dylib") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/DriverKit.framework/DriverKit") == 0);
+    bool do_tpidr = false;
+#else
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
+#endif
     if (!do_svc && !do_tpidr) continue;
 
+    const uint64_t img_addr = info.address + vm::kGuestSlide;
     uint32_t mh[8];
-    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    memcpy(mh, reinterpret_cast<const void*>(img_addr), sizeof mh);
     if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
-    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(img_addr + 32);
 
     std::vector<uint64_t> svc_sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
@@ -359,7 +441,7 @@ void patch_shared_cache_fast_svc() {
         if (initprot & 4) {
           for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
             const uint8_t* sect = cmds + at + 72 + s * 80;
-            uint64_t saddr = rd<uint64_t>(sect + 32);
+            uint64_t saddr = rd<uint64_t>(sect + 32) + vm::kGuestSlide;
             uint64_t ssize = rd<uint64_t>(sect + 40);
             uint32_t sflags = rd<uint32_t>(sect + 64);
             if (!(sflags & 0x80000400u) || ssize < 4) continue;
@@ -370,8 +452,16 @@ void patch_shared_cache_fast_svc() {
               if (do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0) {
                 word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
                 ++total_tpidr;
-              } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
-                svc_sites.push_back(saddr + i * 4);
+              } else if (do_svc && insn == kSvcInsn) {
+                if (i + 1 < nw && is_safe_svc_next(w[i + 1])) {
+                  svc_sites.push_back(saddr + i * 4);
+                }
+#ifdef __APPLE__
+                else {
+                  word_patches.emplace_back(saddr + i * 4, kSvcBrkInsn);
+                  ++total_svc;
+                }
+#endif
               }
             }
           }
@@ -395,12 +485,29 @@ void patch_shared_cache_fast_svc() {
             word_patches.emplace_back(svc_sites[i], b_insn);
             ++total_svc;
           }
+#ifdef __APPLE__
+          else {
+            word_patches.emplace_back(svc_sites[i], kSvcBrkInsn);
+            ++total_svc;
+          }
+#endif
         }
       }
+#ifdef __APPLE__
+      else {
+        for (uint64_t site : svc_sites) {
+          word_patches.emplace_back(site, kSvcBrkInsn);
+          ++total_svc;
+        }
+      }
+#endif
     }
   }
 
   patch_pages_words(word_patches);
+#ifdef __APPLE__
+  g_cache_fast_svc_sites = fast_svc_site_count();
+#endif
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
@@ -496,6 +603,9 @@ void map_shared_cache(const char* guest_dir) {
 
 void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+#ifdef __APPLE__
+    fast_svc_reset_sites(g_cache_fast_svc_sites);
+#endif
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino,
@@ -518,12 +628,31 @@ void reset_and_map_shared_cache(const char* guest_dir) {
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
   }
+#ifdef __APPLE__
+  fast_svc_reset_sites(0);
+#endif
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
 }
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+#ifdef __APPLE__
+  // On macOS hardware TPIDRRO_EL0 and TPIDR_EL0 work natively; instead rewrite any svc #0x80
+  // in standalone binaries/dylibs to brk #0x7d2 (trapped via SIGTRAP, no seccomp needed).
+  auto* w = reinterpret_cast<uint32_t*>(addr);
+  uint64_t n = len / 4, hits = 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    if (w[i] == kSvcInsn) {
+      w[i] = kSvcBrkInsn;
+      ++hits;
+    }
+  }
+  if (hits) {
+    os::clear_icache(reinterpret_cast<void*>(addr), len);
+    ILOG(kLoad, "rewrote %llu svc sites to brk at %#llx", (unsigned long long)hits, (unsigned long long)addr);
+  }
+#else
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
@@ -541,6 +670,7 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
+#endif
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
@@ -562,7 +692,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
-  uint64_t slide = 0, dyld_tramp = 0;
+  // On macOS, executables (PIE at 0x100000000) are slid by vm::kGuestSlide into [kGuestLo, kGuestHi).
+  uint64_t slide = (filetype == 2) ? vm::kGuestSlide : 0, dyld_tramp = 0;
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -573,7 +704,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       off += rd<uint32_t>(cmds + off + 4);
     }
     uint64_t aligned_total = vm::round_up(total);
-    slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
+    slide = vm::allocate(aligned_total + vm::kPage, vm::kGuestLo + 0x04000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
@@ -595,12 +726,25 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (filesize) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
+#ifdef __APPLE__
+          void* r = MAP_FAILED;
+          if (initprot & 4) {
+            r = mmap(reinterpret_cast<void*>(vmaddr), mapped, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+            if (!pread_all(fd, r, filesize, static_cast<off_t>(fileoff))) { close(fd); return 5; }
+          } else {
+            r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
+                     MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+            if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+          }
+#else
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+#endif
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -618,13 +762,15 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                     *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
                   }
                 }
-                __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                        reinterpret_cast<char*>(vmaddr + filesize));
+                os::clear_icache(reinterpret_cast<void*>(vmaddr), filesize);
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed
               }
             }
+            // Rewrite remaining svc #0x80 -> brk #0x7d2 on macOS (or tpidrro/tpidr on Linux).
+            rewrite_tpidrro(vmaddr, filesize);
+            os::clear_icache(reinterpret_cast<void*>(vmaddr), mapped);
           }
           mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;
@@ -659,7 +805,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
   constexpr uint64_t kSize = 8 << 20;
-  constexpr uint64_t kTop = 0x170000000ull;
+  constexpr uint64_t kTop = vm::kStackTop;
   uint64_t lo = kTop - kSize;
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
@@ -670,7 +816,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   *stack_hi = kTop;
 
   uint64_t rnd[6];
-  getrandom(rnd, sizeof rnd, 0);
+  os::get_random(rnd, sizeof rnd);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "executable_path=%s", guest_path);

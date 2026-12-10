@@ -9,7 +9,11 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#else
 #include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 #include <atomic>
@@ -24,6 +28,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "os_compat.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -244,7 +249,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
+#ifdef __APPLE__
+    pthread_setname_np(base ? base + 1 : path_buf);
+#else
     prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
+#endif
     log_program(base ? base + 1 : path_buf);
   }
 
@@ -274,7 +283,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
-  th->host_tid = static_cast<int32_t>(gettid());
+  th->host_tid = static_cast<int32_t>(os::gettid());
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
@@ -644,7 +653,7 @@ trap::Sys fork() {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
-    th->host_tid = static_cast<int32_t>(gettid());
+    th->host_tid = static_cast<int32_t>(os::gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
   }
@@ -830,6 +839,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Its parent looks for dead children when the process events change: tell it once
     // the process is gone (a moment; not waited for longer).
     for (int i = 0; i < 50; ++i) {
+#ifdef __APPLE__
+      if (os::process_is_zombie(hpid)) break;
+#else
       char path[40], buf[128];
       snprintf(path, sizeof path, "/proc/%d/stat", hpid);
       int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -840,6 +852,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
       buf[n] = 0;
       const char* paren = strrchr(buf, ')');
       if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+#endif
       usleep(2000);
     }
     shm::wake_all(&g->events);

@@ -2,6 +2,7 @@
 
 #include "path.h"
 
+#include <cstdio>
 #include <cstdlib>
 
 #include <cstring>
@@ -128,9 +129,25 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
+  // On macOS, whitelist only safe POSIX pseudo-devices so host Darwin-only devices
+  // (/dev/oslog, /dev/oslog_stream, /dev/fsevents, /dev/disk*, ...) return ENOENT
+  // (matching Linux/Android) instead of EACCES or touching host hardware.
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
+#ifdef __APPLE__
+    const char* name = out + 5;
+    bool allow = !strcmp(name, "null") || !strcmp(name, "zero") || !strcmp(name, "random") ||
+                 !strcmp(name, "urandom") || !strcmp(name, "tty") || !strcmp(name, "stdin") ||
+                 !strcmp(name, "stdout") || !strcmp(name, "stderr") || !strcmp(name, "ptmx") ||
+                 !strcmp(name, "fd") || strncmp(name, "fd/", 3) == 0 ||
+                 strncmp(name, "ttys", 4) == 0;
+    if (allow) {
+      memcpy(host_out, out, olen + 1);
+      return 0;
+    }
+#else
     memcpy(host_out, out, olen + 1);
     return 0;
+#endif
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);

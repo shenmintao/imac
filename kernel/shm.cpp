@@ -3,9 +3,7 @@
 #include "shm.h"
 
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -17,6 +15,8 @@
 #include <ctime>
 
 #include "log.h"
+#include "os_compat.h"
+#include "path.h"
 
 namespace idroid::shm {
 namespace {
@@ -59,19 +59,23 @@ constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 inline uint64_t ticks() {
+#ifdef __APPLE__
+  return os::mach_abs_time();
+#else
   uint64_t t;
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
+#endif
 }
 inline uint64_t tick_rate() {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return f;
+  return os::timebase_freq();
 }
 
-// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
-// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
+// Does thread `tid` (of any process) still run?
 bool thread_alive(uint32_t tid) {
+#ifdef __APPLE__
+  return os::process_alive(os::pid_from_compact_tid(tid));
+#else
   char path[40], buf[256];
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -82,12 +86,13 @@ bool thread_alive(uint32_t tid) {
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
   return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
+#endif
 }
 
 }  // namespace
 
 void Lock::lock() {
-  uint32_t tid = static_cast<uint32_t>(gettid());
+  uint32_t tid = static_cast<uint32_t>(os::gettid());
   bool waited = false, looked = false;
   while (true) {
     uint32_t v = s_.load(std::memory_order_relaxed);
@@ -117,7 +122,7 @@ void Lock::lock() {
       v |= kWaiters;
     }
     struct timespec ts = {0, kOwnerCheckNs};
-    long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
+    long r = os::futex(&s_, FUTEX_WAIT, static_cast<int>(v), &ts);
     waited = true;
     if (r < 0 && errno == ETIMEDOUT && !thread_alive(v & kTid)) {
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
@@ -132,11 +137,11 @@ void Lock::lock() {
 
 void Lock::unlock() {
   uint32_t v = s_.exchange(0, std::memory_order_release);
-  if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+  if (v & kWaiters) os::futex(&s_, FUTEX_WAKE, 1);
 }
 
 void futex_wake_all(std::atomic<uint32_t>* w) {
-  syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+  os::futex(w, FUTEX_WAKE, INT_MAX);
 }
 
 void wake_all(std::atomic<uint32_t>* w) {
@@ -150,14 +155,34 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns) {
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};
     tp = &ts;
   }
-  long r = syscall(SYS_futex, w, FUTEX_WAIT, expect, tp, nullptr, 0);
+  long r = os::futex(w, FUTEX_WAIT, static_cast<int>(expect), tp);
   return !(r < 0 && errno == ETIMEDOUT);
 }
 
 void init() {
+#ifdef __APPLE__
+  char tmpl[path::kMax + 64];
+  snprintf(tmpl, sizeof tmpl, "%s/ikernel-arena.XXXXXX", path::shm_dir());
+  mkdir(path::shm_dir(), 0777);
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    snprintf(tmpl, sizeof tmpl, "/tmp/ikernel-arena.XXXXXX");
+    fd = mkstemp(tmpl);
+  }
+  if (fd >= 0) {
+    os::set_cloexec(fd);
+    unlink(tmpl);
+  }
+  if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0)
+    fatal("shared arena: file (%s)", strerror(errno));
+  void* p = mmap(reinterpret_cast<void*>(0x20000000000ull), kArenaSize, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_FIXED, fd, 0);
+  if (p == MAP_FAILED) p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#else
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
   void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+#endif
   if (p == MAP_FAILED) fatal("shared arena: mmap");
   close(fd);
   g_base = static_cast<uint8_t*>(p);
@@ -207,6 +232,9 @@ void* alloc(size_t n) {
 }
 
 void zero(void* p, size_t len) {
+#ifdef __APPLE__
+  memset(p, 0, len);
+#else
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;
   uintptr_t pa = (a + 4095) & ~uintptr_t{4095}, pe = e & ~uintptr_t{4095};
   if (pe <= pa) { memset(p, 0, len); return; }
@@ -214,6 +242,7 @@ void zero(void* p, size_t len) {
   if (madvise(reinterpret_cast<void*>(pa), pe - pa, MADV_REMOVE) != 0)
     memset(reinterpret_cast<void*>(pa), 0, pe - pa);
   memset(reinterpret_cast<void*>(pe), 0, e - pe);
+#endif
 }
 
 void free(void* p) {
@@ -221,9 +250,11 @@ void free(void* p) {
   Block* b = static_cast<Block*>(p) - 1;
   int c = class_of(b->size);
   const bool small = c >= 0 && (32ull << c) == b->size;
+#ifndef __APPLE__
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable.
   if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
+#endif
   Hold h(g_hdr->lock);
   if (small) {
     b->next = g_hdr->free_class[c];

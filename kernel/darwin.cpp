@@ -10,11 +10,15 @@
 #include <cstring>
 #include <unistd.h>
 
+#include "os_compat.h"
 #include "path.h"
 
 namespace idroid::darwin {
 
 int err(int e) {
+#ifdef __APPLE__
+  return e;
+#else
   if (e >= 1 && e <= 34 && e != 11) return e;
   switch (e) {
     case EAGAIN: return EAGAIN_;
@@ -67,6 +71,7 @@ int err(int e) {
     case ENOTRECOVERABLE: return 104;
     default: return EIO_;
   }
+#endif
 }
 
 int open_flags_to_linux(int d) {
@@ -81,7 +86,11 @@ int open_flags_to_linux(int d) {
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
+#ifdef __APPLE__
+  if (d & O_SYMLINK_) l |= O_SYMLINK;
+#else
   if (d & O_SYMLINK_) l |= O_PATH | O_NOFOLLOW;
+#endif
   return l;
 }
 
@@ -95,10 +104,17 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
   o->uid = s.st_uid;
   o->gid = s.st_gid;
   o->rdev = static_cast<int32_t>(s.st_rdev);
+#ifdef __APPLE__
+  o->atime = {s.st_atimespec.tv_sec, s.st_atimespec.tv_nsec};
+  o->mtime = {s.st_mtimespec.tv_sec, s.st_mtimespec.tv_nsec};
+  o->ctime = {s.st_ctimespec.tv_sec, s.st_ctimespec.tv_nsec};
+  o->birthtime = {s.st_birthtimespec.tv_sec, s.st_birthtimespec.tv_nsec};
+#else
   o->atime = {s.st_atim.tv_sec, s.st_atim.tv_nsec};
   o->mtime = {s.st_mtim.tv_sec, s.st_mtim.tv_nsec};
   o->ctime = {s.st_ctim.tv_sec, s.st_ctim.tv_nsec};
   o->birthtime = o->ctime;
+#endif
   o->size = s.st_size;
   o->blocks = s.st_blocks;
   o->blksize = static_cast<int32_t>(s.st_blksize);
@@ -113,18 +129,18 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
+  if (S_ISLNK(st.st_mode)) return 0;
   uint32_t perms = mode & 07777;
   uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
   if (host_perms != perms) {
-    if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
-    else setxattr(host_path, kModeAttr, &v, 2, 0);
+    if (fd >= 0) os::xattr_fset(fd, kModeAttr, &v, 2, 0);
+    else os::xattr_set(host_path, kModeAttr, &v, 2, 0, true);
   } else {
-    if (fd >= 0) fremovexattr(fd, kModeAttr);
-    else removexattr(host_path, kModeAttr);
+    if (fd >= 0) os::xattr_fremove(fd, kModeAttr);
+    else os::xattr_remove(host_path, kModeAttr, true);
   }
   return 0;
 }
@@ -156,14 +172,12 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (flags == 0) {
-    if (fd >= 0) fremovexattr(fd, kFlagsAttr);
-    else if (follow) removexattr(host_path, kFlagsAttr);
-    else lremovexattr(host_path, kFlagsAttr);
+    if (fd >= 0) os::xattr_fremove(fd, kFlagsAttr);
+    else os::xattr_remove(host_path, kFlagsAttr, follow);
     return 0;
   }
-  r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
-              : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
-                        : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
+  r = fd >= 0 ? os::xattr_fset(fd, kFlagsAttr, &flags, 4, 0)
+              : os::xattr_set(host_path, kFlagsAttr, &flags, 4, 0, follow);
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
   return 0;
 }
@@ -171,9 +185,8 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   if (host_path && is_immutable_system_path(host_path)) return 0;
   uint32_t flags = 0;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
-                      : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
-                                : lgetxattr(host_path, kFlagsAttr, &flags, 4));
+  ssize_t n = fd >= 0 ? os::xattr_fget(fd, kFlagsAttr, &flags, 4)
+                      : os::xattr_get(host_path, kFlagsAttr, &flags, 4, follow);
   return n == 4 ? flags : 0;
 }
 
@@ -181,11 +194,7 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
 uint32_t default_owner(const char* host_path, int fd) {
   char buf[4096];
   if (!host_path) {
-    char link[64];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, buf, sizeof buf - 1);
-    if (n <= 0) return 0;
-    buf[n] = 0;
+    if (!os::fd_path(fd, buf, sizeof buf)) return 0;
     host_path = buf;
   }
   const char* m = strstr(host_path, "/private/var/mobile");
@@ -197,14 +206,12 @@ void set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool f
   uint32_t def = default_owner(host_path, fd);
   if (uid == def && gid == def) {
     if (is_new) return;
-    if (fd >= 0) fremovexattr(fd, kOwnerAttr);
-    else if (follow) removexattr(host_path, kOwnerAttr);
-    else lremovexattr(host_path, kOwnerAttr);
+    if (fd >= 0) os::xattr_fremove(fd, kOwnerAttr);
+    else os::xattr_remove(host_path, kOwnerAttr, follow);
     return;
   }
-  if (fd >= 0) fsetxattr(fd, kOwnerAttr, v, 8, 0);
-  else if (follow) setxattr(host_path, kOwnerAttr, v, 8, 0);
-  else lsetxattr(host_path, kOwnerAttr, v, 8, 0);
+  if (fd >= 0) os::xattr_fset(fd, kOwnerAttr, v, 8, 0);
+  else os::xattr_set(host_path, kOwnerAttr, v, 8, 0, follow);
 }
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
@@ -216,8 +223,8 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (need_owner) {
     uint32_t own[2];
-    ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
-                         : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
+    ssize_t on = fd >= 0 ? os::xattr_fget(fd, kOwnerAttr, own, 8)
+                         : os::xattr_get(host_path, kOwnerAttr, own, 8, follow);
     if (on == 8) {
       st.st_uid = own[0];
       st.st_gid = own[1];
@@ -227,8 +234,8 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_mode || S_ISLNK(st.st_mode)) return;
   uint16_t v;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
-                      : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
+  ssize_t n = fd >= 0 ? os::xattr_fget(fd, kModeAttr, &v, 2)
+                      : os::xattr_get(host_path, kModeAttr, &v, 2, follow);
   if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
 }
 }  // namespace idroid::darwin

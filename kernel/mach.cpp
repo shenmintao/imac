@@ -16,6 +16,7 @@
 #include "ipc.h"
 #include "proc.h"
 #include "log.h"
+#include "os_compat.h"
 #include "signals.h"
 #include "threads.h"
 #include "trap.h"
@@ -233,9 +234,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return KERN_SUCCESS;
     }
     case M_mach_wait_until_trap: {
-      uint64_t now;
-      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-      now += get<uint64_t>(vm::kCommpage + 0x88);
+      uint64_t now = os::mach_abs_time();
       if (a[0] > now) {
         uint64_t ns = (a[0] - now) * commpage::g_timebase_numer / commpage::g_timebase_denom;
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};

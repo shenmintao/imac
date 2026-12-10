@@ -9,27 +9,79 @@
 namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
-inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-inline constexpr uint64_t kGuestHi = 0x1000000000ull;   // 64 GiB: includes the commpages
+#ifdef __APPLE__
+// macOS ARM64 permanently locks [0x180000000..0x7000000000) for its own shared region and
+// guard area, while [0x8000000000..0x9000000000) (512..576 GiB) is wide open and fits cleanly
+// within iOS 27.2.1's 55-bit arm64e ISA_MASK. Shift the guest range by +512 GiB while keeping
+// kCommpage/kCommpageRo at macOS XNU's native 0xFFFFFC000/0xFFFFF4000.
+inline constexpr uint64_t kGuestSlide       = 0x8000000000ull;
+inline constexpr uint64_t kGuestLo          = 0x8100000000ull;
+inline constexpr uint64_t kGuestHi          = 0x9000000000ull;
+inline constexpr uint64_t kSharedRegionBase = 0x8180000000ull;
+inline constexpr uint64_t kStackTop         = 0x8170000000ull;
+inline constexpr uint64_t kCommpage         = 0xFFFFFC000ull;
+inline constexpr uint64_t kCommpageRo       = 0xFFFFF4000ull;
+inline constexpr uint64_t kNestingStart     = 0x8FC0000000ull;
+inline constexpr uint64_t kDefaultRangeEnd  = 0x8400000000ull;
+// iOS 27 xzone_malloc asserts every heap/pointer-range address < XZM_LIMIT_ADDRESS (0x8000000000,
+// 39-bit VA) and requires >= 14 GiB of combined vm.malloc_ranges space. Reserve all free gaps in
+// macOS's [0x7000000000..0x8000000000) window (typically ~36-40 GiB split around the host's own
+// xzone heap) and partition them into vm.malloc_ranges[0], tagged heap, and vm.malloc_ranges[1].
+inline constexpr uint64_t kHeapZoneLo       = 0x7000000000ull;
+inline constexpr uint64_t kHeapZoneHi       = 0x8000000000ull;
+struct HeapRange { uint64_t lo, hi; };
+extern HeapRange g_heap_gaps[8];
+extern int g_nheap_gaps;
+extern HeapRange g_mr0, g_mr1;
+extern uint64_t g_heap_alloc_lo;
+extern uint64_t g_heap_alloc_hi;
+inline uint64_t heap_range_lo() { return g_heap_alloc_lo; }
+inline uint64_t heap_range_hi() { return g_heap_alloc_hi; }
+inline constexpr uint64_t kAllocHint        = 0x8310000000ull;
+#else
+inline constexpr uint64_t kGuestSlide       = 0ull;
+inline constexpr uint64_t kGuestLo          = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
+inline constexpr uint64_t kGuestHi          = 0x1000000000ull;   // 64 GiB: includes the commpages
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
-inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
-inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
-inline constexpr uint64_t kNestingStart = 0xFC0000000ull;  // nothing is allocated above
+inline constexpr uint64_t kStackTop         = 0x170000000ull;
+inline constexpr uint64_t kCommpage         = 0xFFFFFC000ull;
+inline constexpr uint64_t kCommpageRo       = 0xFFFFF4000ull;
+inline constexpr uint64_t kNestingStart     = 0xFC0000000ull;    // nothing is allocated above
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag
 // (malloc's small/large/tiny/..., IOSurface, CoreGraphics, ...) go to the heap range;
 // everything else to the default range. vm.malloc_ranges reports the holes.
-inline constexpr uint64_t kDefaultRangeEnd = 0x400000000ull;  // ~ARM64_MAX_OFFSET_DEVICE_LARGE
-inline constexpr uint64_t kHeapRangeLo = 0x500000000ull;   // 10 GiB data range, as XNU carves it
-inline constexpr uint64_t kHeapRangeHi = 0x780000000ull;
-inline constexpr uint64_t kAllocHint = 0x310000000ull;     // default range, above the cache
+inline constexpr uint64_t kDefaultRangeEnd  = 0x400000000ull;    // ~ARM64_MAX_OFFSET_DEVICE_LARGE
+inline constexpr uint64_t kHeapRangeLo      = 0x500000000ull;    // 10 GiB data range, as XNU carves it
+inline constexpr uint64_t kHeapRangeHi      = 0x780000000ull;
+inline uint64_t heap_range_lo() { return kHeapRangeLo; }
+inline uint64_t heap_range_hi() { return kHeapRangeHi; }
+inline constexpr uint64_t kAllocHint        = 0x310000000ull;    // default range, above the cache
+#endif
 bool is_heap_tag(uint32_t tag);
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
+#ifdef __APPLE__
+inline bool in_heap(uint64_t a) {
+  for (int i = 0; i < g_nheap_gaps; ++i)
+    if (a >= g_heap_gaps[i].lo && a < g_heap_gaps[i].hi) return true;
+  return false;
+}
+inline bool range_in_heap(uint64_t a, uint64_t len) {
+  for (int i = 0; i < g_nheap_gaps; ++i)
+    if (a >= g_heap_gaps[i].lo && a <= g_heap_gaps[i].hi && len <= g_heap_gaps[i].hi - a) return true;
+  return false;
+}
+inline bool in_guest(uint64_t a) { return (a >= kGuestLo && a < kGuestHi) || in_heap(a); }
+inline bool range_in_guest(uint64_t a, uint64_t len) {
+  return (a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a) || range_in_heap(a, len);
+}
+#else
 inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < kGuestHi; }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
   return a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a;
 }
+#endif
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();

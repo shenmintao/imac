@@ -2,9 +2,7 @@
 
 // The commpages: the read-write one at 0xFFFFFC000 and the read-only one at 0xFFFFF4000
 // (layout version 1). Offsets from xnu osfmk/arm/cpu_capabilities.h.
-#include <sys/auxv.h>
 #include <sys/mman.h>
-#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -13,20 +11,22 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "os_compat.h"
 #include "vm.h"
 
 namespace idroid::commpage {
 namespace {
 
-template <typename T>
-void put(uint8_t* page, uint32_t off, T v) {
-  memcpy(page + off, &v, sizeof v);
-}
-
+#ifndef __APPLE__
 uint64_t cntfrq() {
   uint64_t f;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
+}
+
+template <typename T>
+void put(uint8_t* page, uint32_t off, T v) {
+  memcpy(page + off, &v, sizeof v);
 }
 
 uint64_t cntvct() {
@@ -68,12 +68,26 @@ uint64_t capabilities(int ncpu) {
   // Never: SME/SME2 (Apple's ABI for them is not the host's), AMX, TPRO.
   return c;
 }
+#endif
 
 }  // namespace
 
 uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
 
 void install() {
+#ifdef __APPLE__
+  // macOS XNU natively maps the compatible 64-bit commpages at 0xFFFFFC000 and 0xFFFFF4000.
+  // Use host mach_timebase_info() rather than cntfrq_el0 (on Apple M4 cntfrq_el0 is 1 GHz
+  // while the XNU mach_absolute_time() timebase is 125/3 = 24 MHz).
+  os::timebase_info(&g_timebase_numer, &g_timebase_denom);
+  ILOG(kLoad, "commpage native macOS XNU timebase %llu/%llu",
+       (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);
+#else
+  uint64_t f = cntfrq();
+  uint64_t a = 1000000000ull, b = f;
+  while (b) { uint64_t t = a % b; a = b; b = t; }
+  g_timebase_numer = 1000000000ull / a;
+  g_timebase_denom = f / a;
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
     if (mmap(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
@@ -106,14 +120,6 @@ void install() {
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
   }
-  // mach_absolute_time() = CNTVCT + offset, in CNTVCT ticks; mach_timebase_info
-  // gives the ratio to nanoseconds. The offset makes absolute time start near zero,
-  // as after a boot.
-  uint64_t f = cntfrq();
-  uint64_t a = 1000000000ull, b = f;
-  while (b) { uint64_t t = a % b; a = b; b = t; }
-  g_timebase_numer = 1000000000ull / a;
-  g_timebase_denom = f / a;
   // One offset for every process (fork inherits it): absolute time is system-wide.
   static uint64_t s_offset = static_cast<uint64_t>(-static_cast<int64_t>(cntvct())) + f;
   put<uint64_t>(rw, 0x088, s_offset);
@@ -129,6 +135,7 @@ void install() {
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
        (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);
+#endif
 }
 
 }  // namespace idroid::commpage

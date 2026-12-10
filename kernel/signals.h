@@ -3,7 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <pthread.h>
-#include <ucontext.h>
+#include "os_compat.h"
 
 namespace idroid {
 
@@ -22,12 +22,17 @@ struct ThreadHost {
   uint64_t guest_tid;   // +32
   int32_t host_tid;     // +40
   int32_t in_handler;   // +44
-  uint64_t host_tpidr;  // +48: bionic's TLS (entry.S)
+  uint64_t host_tpidr;  // +48: host TPIDRRO_EL0 (macOS) / bionic TLS TPIDR_EL0 (Linux)
   ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
   uint64_t tmp_x15;     // +64: fast-svc scratch for guest x15 (entry.S / trampoline)
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   alignas(16) uint64_t fast_q[64];  // +80: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +592: guest register frame for userspace fast svc
+#ifdef __APPLE__
+  alignas(16) struct __darwin_mcontext64 fast_mc;  // +656: fast_uc.uc_mcontext points here
+  pthread_t host_pthread;
+  alignas(16) uint64_t bootstrap_tsd[16];          // initial guest TSD before set_cthread
+#endif
   // Mach thread_suspend from another thread of the process (thread_suspend_port): the
   // suspends outstanding, and whether the thread stands still for them, with the guest
   // registers it stands with. Futex words.
@@ -37,16 +42,28 @@ struct ThreadHost {
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
+static_assert(__builtin_offsetof(ThreadHost, tsd) == 16);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
+#ifdef __APPLE__
+static_assert(__builtin_offsetof(ThreadHost, fast_mc) == 656);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss) == 16);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__x) == 16);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__fp) == 248);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__lr) == 256);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__sp) == 264);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__pc) == 272);
+static_assert(__builtin_offsetof(struct __darwin_mcontext64, __ss.__cpsr) == 280);
+#else
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
 static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
 static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
+#endif
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 
 // Sets up the calling host thread to run guest code: alternate stack with its
@@ -58,18 +75,21 @@ void thread_retire();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 
-// kill -PWR PID from outside: every thread of the process logs where its guest code is
-// (the program counter and the frames' return addresses; in a system call, the call's).
-// For a system that has stopped doing something: what each thread waits in.
+// kill -PWR PID (or SIGINFO/SIGUSR2 on macOS) from outside: every thread logs guest frames.
+#ifdef __APPLE__
+inline constexpr int kDumpSignal = SIGUSR2;
+inline constexpr int kSuspendSignal = SIGUSR1;
+// Global fast-svc return-PC table & TSD->ThreadHost* lookup table used by entry_macos.S.
+inline constexpr size_t kFastSvcMaxSites = 4096;
+inline constexpr size_t kTsdTableSize = 4096;
+struct TsdSlot {
+  uint64_t tsd;
+  ThreadHost* th;
+};
+#else
 inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
-
-// Mach thread_suspend, thread_resume and thread_get_state on a thread of this process named
-// by its thread port (in this process's space), as a garbage collector stops the world with
-// them (Boehm GC's darwin_stop_world, in Unity's IL2CPP). KERN_* results. A thread suspended
-// in guest code stands still in kSuspendSignal's handler; one in a system call stands with the
-// call's guest registers and stops where the call returns to guest code, so it never stops
-// inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+#endif
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
@@ -101,7 +121,17 @@ void install_seccomp();
 
 }  // namespace idroid
 
-// regs: x0..x7, sp, pc, x18
+// regs: x0..x7, sp, pc, x18 (guest tsd on macOS)
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
-// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
+// Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S / entry_macos.S).
 extern "C" void idroid_fast_svc_entry();
+#ifdef __APPLE__
+extern "C" idroid::TsdSlot idroid_tsd_table[idroid::kTsdTableSize];
+extern "C" uint64_t idroid_fast_svc_pc_table[idroid::kFastSvcMaxSites];
+extern "C" uint64_t idroid_set_guest_tsd(idroid::ThreadHost* th, uint64_t tsd);
+namespace idroid {
+uint32_t fast_svc_alloc_site(uint64_t ret_pc);
+void fast_svc_reset_sites(uint32_t keep_count);
+uint32_t fast_svc_site_count();
+}  // namespace idroid
+#endif

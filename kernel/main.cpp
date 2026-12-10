@@ -5,6 +5,9 @@
 //   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
 #include <cstdint>
 #include <dirent.h>
+#ifdef __APPLE__
+#include <sys/resource.h>
+#endif
 #include <unistd.h>
 
 #include <cstdio>
@@ -57,6 +60,7 @@ uint32_t parse_log(const char* s) {
   return m;
 }
 
+#ifndef __APPLE__
 // Until the guest's handlers are in place: a system call the host's own seccomp filter
 // rejects (an Android app's processes run under one) would end the process silently.
 void host_rejects_syscall(int, siginfo_t* si, void*) {
@@ -65,16 +69,19 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
   if (write(2, line, static_cast<size_t>(n)) < 0) {}
   _exit(126);
 }
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifndef __APPLE__
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, nullptr);
   }
+#endif
   const char* root = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
@@ -135,6 +142,16 @@ int main(int argc, char** argv) {
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
+#ifdef __APPLE__
+  // macOS defaults RLIMIT_NOFILE to 256, which is below kLogFd (1000) and inert fds (900+).
+  {
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 8192) {
+      rl.rlim_cur = rl.rlim_max < 8192 ? rl.rlim_max : 8192;
+      setrlimit(RLIMIT_NOFILE, &rl);
+    }
+  }
+#endif
   log_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);

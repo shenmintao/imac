@@ -20,6 +20,7 @@
 #include "lock.h"
 #include "log.h"
 #include "memobj.h"
+#include "os_compat.h"
 #include "proc.h"
 #include "shm.h"
 #include "vm.h"
@@ -1178,11 +1179,7 @@ bool g_watch_started = false;
 ReadyHook g_hook = nullptr;
 
 uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
+  return os::mach_abs_time();
 }
 
 void* timer_main(void*) {

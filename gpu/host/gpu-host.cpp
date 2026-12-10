@@ -55,7 +55,17 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <libproc.h>
+#include <sys/ucred.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+extern "C" int rvg_macos_region_fd();
+#else
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <unwind.h>
 
@@ -68,6 +78,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -89,6 +100,10 @@
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
 namespace threads {
+#ifdef __APPLE__
+void dump_all() {}
+void install() {}
+#else
 const int kSignal = SIGRTMIN + 7;
 std::atomic<int> g_pending{0};
 
@@ -149,6 +164,7 @@ void install() {
   sa.sa_flags = SA_RESTART;
   sigaction(kSignal, &sa, nullptr);
 }
+#endif
 }  // namespace threads
 
 namespace {
@@ -325,10 +341,22 @@ class Host {
     if (surface_ram_bytes) {
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
       // mapped here for the device, for as long as the process lives.
+#ifdef __APPLE__
+      char tmpl[] = "/tmp/idroid-surfaces.XXXXXX";
+      ram_fd_ = mkstemp(tmpl);
+      if (ram_fd_ >= 0) {
+        unlink(tmpl);
+        fcntl(ram_fd_, F_SETFD, FD_CLOEXEC);
+      }
+      void* at = MAP_FAILED;
+      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
+        at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ram_fd_, 0);
+#else
       ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
       void* at = MAP_FAILED;
       if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
         at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+#endif
       if (at == MAP_FAILED) {
         say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
             strerror(errno));
@@ -349,7 +377,12 @@ class Host {
     config.struct_size = sizeof config;
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
-    // The display's window, the image reader's: the library draws what is presented into it.
+    // The display's window: on macOS a native AppKit/CAMetalLayer window, on Android an image reader's.
+#ifdef __APPLE__
+    if (display) {
+      config.window = display->window_config();
+    }
+#else
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
     if (display) {
@@ -358,6 +391,7 @@ class Host {
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
+#endif
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
@@ -382,10 +416,12 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-    // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
-    write_reg(RGFX_REG_DRIVER_FEATURES_LO,
-              static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
+    // The features from bit 3 this driver carries out (RgfxFeatures.hpp): shared events, and
+    // 16 KiB guest pages (unlocking SURFACE_PAGES/SURFACE_CACHE on 16 KiB Apple Silicon hosts).
+    const uint64_t want_features =
+        features_ & (RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_PAGES_16K);
+    write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(want_features));
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>(want_features >> 32));
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -393,6 +429,8 @@ class Host {
       say("the device did not take DRIVER_READY");
       return false;
     }
+    features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) |
+                read_reg(RGFX_REG_FEATURES_LO);
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
     arm_control();
@@ -429,8 +467,12 @@ class Host {
     std::vector<uint8_t> answer;
     for (;;) {
       ssize_t n;
+#ifdef __APPLE__
+      n = recv_packet(fd, packet.data(), packet.size());
+#else
       do n = recv(fd, packet.data(), packet.size(), 0);
       while (n < 0 && errno == EINTR);
+#endif
       if (n <= 0) break;
       gpulink::Request rq;
       if (static_cast<size_t>(n) < sizeof rq) break;
@@ -672,6 +714,31 @@ class Host {
   // The region's file: the library maps a memfd of its own and hands out the mapping alone,
   // so it is found among this process's files by the mapping's inode.
   int find_region_file() {
+#ifdef __APPLE__
+    const int fd = rvg_macos_region_fd();
+    if (fd < 0) return -1;
+    const int found = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (found < 0) return -1;
+    const uint64_t pg = static_cast<uint64_t>(getpagesize());
+    const uint64_t off_aligned = RGFX_CONTROL_COMPLETE_OFFSET & ~(pg - 1);
+    const uint64_t in_page = RGFX_CONTROL_COMPLETE_OFFSET - off_aligned;
+    const size_t map_len = static_cast<size_t>((in_page + kArmed + sizeof(uint32_t) + pg - 1) & ~(pg - 1));
+    void* probe = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, found, static_cast<off_t>(off_aligned));
+    if (probe == MAP_FAILED) {
+      close(found);
+      return -1;
+    }
+    const uint32_t before = load32(ring0_complete() + kArmed);
+    store32(ring0_complete() + kArmed, before ^ 1);
+    const bool same = load32(static_cast<uint8_t*>(probe) + in_page + kArmed) == (before ^ 1);
+    store32(ring0_complete() + kArmed, before);
+    munmap(probe, map_len);
+    if (!same) {
+      close(found);
+      return -1;
+    }
+    return found;
+#else
     FILE* maps = fopen("/proc/self/maps", "r");
     if (!maps) return -1;
     unsigned long long inode = 0;
@@ -719,6 +786,7 @@ class Host {
       return -1;
     }
     return found;
+#endif
   }
 
   static void raise(void* ctx, uint32_t vector) {
@@ -938,6 +1006,14 @@ class Host {
 
   // Who is at the other end of `fd`, for the log: its pid and its program's name.
   static std::string peer_name(int fd) {
+#ifdef __APPLE__
+    pid_t pid = 0;
+    socklen_t len = sizeof pid;
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0) return "?";
+    char name[64] = "?";
+    if (proc_name(pid, name, sizeof name) <= 0 || name[0] == '\0') strcpy(name, "?");
+    return std::to_string(pid) + " " + name;
+#else
     ucred cred = {};
     socklen_t len = sizeof cred;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return "?";
@@ -948,6 +1024,7 @@ class Host {
       fclose(f);
     }
     return std::to_string(cred.pid) + " " + name;
+#endif
   }
 
   Client* new_client(int peer) {
@@ -1055,7 +1132,11 @@ class Host {
   // cleared where the kernel refuses that.
   void give_block(uint64_t offset, uint64_t bytes) {
     uint8_t* at = const_cast<uint8_t*>(region_) + offset;
+#ifdef __APPLE__
+    memset(at, 0, bytes);
+#else
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
+#endif
     auto next = free_.lower_bound(offset);
     if (next != free_.end() && next->first == offset + bytes) {
       bytes += next->second;
@@ -2560,6 +2641,9 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+#ifdef __APPLE__
+      if (display_out_ && it->second != 0) display_out_->note_drawn();
+#endif
     } else {
       refused_surface_ = it->second;
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
@@ -2580,7 +2664,80 @@ class Host {
     return end < chunk.chunk_offset || end >= chunk.total_length;
   }
 
+#ifdef __APPLE__
+  static bool recv_exact(int fd, void* buf, size_t need) {
+    size_t got = 0;
+    while (got < need) {
+      ssize_t n;
+      do n = recv(fd, static_cast<uint8_t*>(buf) + got, need - got, 0);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0) return false;
+      got += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  static ssize_t recv_packet(int fd, void* buf, size_t cap) {
+    uint32_t total = 0;
+    if (!recv_exact(fd, &total, sizeof total)) return 0;
+    if (total > cap) {
+      errno = EMSGSIZE;
+      return -1;
+    }
+    if (total && !recv_exact(fd, buf, total)) return -1;
+    return static_cast<ssize_t>(total);
+  }
+#endif
+
   static bool send_packet(int fd, const std::vector<uint8_t>& bytes, int pass_fd) {
+#ifdef __APPLE__
+    uint32_t total = static_cast<uint32_t>(bytes.size());
+    iovec all[2] = {{&total, sizeof total}, {const_cast<uint8_t*>(bytes.data()), bytes.size()}};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    if (pass_fd >= 0) {
+      msghdr dummy = {};
+      dummy.msg_control = control;
+      dummy.msg_controllen = sizeof control;
+      cmsghdr* cm = CMSG_FIRSTHDR(&dummy);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+    }
+    const size_t need = sizeof total + bytes.size();
+    size_t sent = 0;
+    bool sent_cmsg = (pass_fd < 0);
+    while (sent < need) {
+      iovec cur[2];
+      int ncur = 0;
+      size_t skip = sent;
+      for (int i = 0; i < 2; ++i) {
+        if (all[i].iov_len == 0) continue;
+        if (skip >= all[i].iov_len) {
+          skip -= all[i].iov_len;
+          continue;
+        }
+        cur[ncur].iov_base = static_cast<uint8_t*>(all[i].iov_base) + skip;
+        cur[ncur].iov_len = all[i].iov_len - skip;
+        skip = 0;
+        ncur++;
+      }
+      msghdr m = {};
+      m.msg_iov = cur;
+      m.msg_iovlen = ncur;
+      if (!sent_cmsg) {
+        m.msg_control = control;
+        m.msg_controllen = sizeof control;
+      }
+      ssize_t n;
+      do n = sendmsg(fd, &m, 0);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0) return false;
+      sent_cmsg = true;
+      sent += static_cast<size_t>(n);
+    }
+    return true;
+#else
     iovec iov = {const_cast<uint8_t*>(bytes.data()), bytes.size()};
     msghdr msg = {};
     msg.msg_iov = &iov;
@@ -2599,6 +2756,7 @@ class Host {
     do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
     while (n < 0 && errno == EINTR);
     return n == static_cast<ssize_t>(bytes.size());
+#endif
   }
 
   RvgGraphicsDevice* device_ = nullptr;
@@ -2676,13 +2834,28 @@ class Host {
 int main(int argc, char** argv) {
   int arg = 1;
   const char* relay = nullptr;
+#ifdef __APPLE__
+  bool use_window = false;
+  int panel_port = 27042;
+#endif
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
+#ifdef __APPLE__
+    } else if (!strcmp(argv[arg], "--window")) {
+      use_window = true;
+    } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
+      use_window = true;
+      const char* v = argv[++arg];
+      char* endp = nullptr;
+      long p = strtol(v, &endp, 10);
+      if (endp && *endp == '\0' && p >= 0 && p <= 65535) panel_port = static_cast<int>(p);
+#else
     } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
       relay = argv[++arg];
+#endif
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
       arg++;
@@ -2711,8 +2884,8 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
-            "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--window|--display ARG [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
+            "  SOCKET           \"@name\" is a socket in the abstract namespace (or /tmp/name on macOS)\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
             "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
@@ -2722,14 +2895,32 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "  --window         (macOS) open a native GPU window and forward input to ikernel (port 27042)\n"
+            "  --display ARG    (Android) display relay command; (macOS) open window with panel port ARG\n");
     return 2;
   }
   const char* path = argv[arg];
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
+#ifdef __APPLE__
+  std::string sock_path = path[0] == '@' ? ("/tmp/" + std::string(path + 1)) : std::string(path);
+  const size_t len = sock_path.size();
+  if (len == 0 || len >= sizeof addr.sun_path) {
+    say("a socket name of %zu bytes", len);
+    return 2;
+  }
+  memcpy(addr.sun_path, sock_path.c_str(), len + 1);
+  socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len + 1);
+  unlink(sock_path.c_str());
+  int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listener >= 0) fcntl(listener, F_SETFD, FD_CLOEXEC);
+  if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
+      listen(listener, 64) != 0) {
+    say("cannot listen on %s: %s", sock_path.c_str(), strerror(errno));
+    return 1;
+  }
+#else
   const size_t len = strlen(path);
   if (len == 0 || len >= sizeof addr.sun_path) {
     say("a socket name of %zu bytes", len);
@@ -2747,6 +2938,7 @@ int main(int argc, char** argv) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
+#endif
   // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
   // (blocked in every other, from here).
   sigset_t dump_set;
@@ -2757,8 +2949,14 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
+#ifdef __APPLE__
+  (void)relay;
+  if (use_window && !display.start(mode_width, mode_height, panel_port)) use_window = false;
+  if (!host.start(use_window ? &display : nullptr, surface_ram_mib << 20)) return 1;
+#else
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+#endif
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
@@ -2766,6 +2964,30 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+#ifdef __APPLE__
+  say("listening on %s", sock_path.c_str());
+  auto accept_loop = [listener] {
+    for (;;) {
+      int fd = accept(listener, nullptr, nullptr);
+      if (fd < 0) {
+        if (errno == EINTR) continue;
+        say("accept: %s", strerror(errno));
+        _exit(1);
+      }
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
+      int one = 1;
+      setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+      std::thread([fd] { host.serve(fd); }).detach();
+    }
+  };
+  if (use_window) {
+    std::thread(accept_loop).detach();
+    CFRunLoopRun();
+    return 0;
+  }
+  accept_loop();
+  return 0;
+#else
   say("listening on %s", path);
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
@@ -2776,4 +2998,5 @@ int main(int argc, char** argv) {
     }
     std::thread([fd] { host.serve(fd); }).detach();
   }
+#endif
 }

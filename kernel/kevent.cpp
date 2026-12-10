@@ -4,10 +4,85 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#endif
 #include <sys/ioctl.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+namespace host_kq_impl {
+inline int create() {
+  int kq = ::kqueue();
+  if (kq >= 0) fcntl(kq, F_SETFD, FD_CLOEXEC);
+  return kq;
+}
+inline int arm(int hkq, int fd, int16_t filter, uint32_t fflags, int64_t data, int knote_idx) {
+  struct ::kevent ev{};
+  EV_SET(&ev, static_cast<uintptr_t>(fd), filter,
+         EV_ADD | EV_ENABLE | EV_ONESHOT, fflags, static_cast<intptr_t>(data),
+         reinterpret_cast<void*>(static_cast<uintptr_t>(knote_idx)));
+  return ::kevent(hkq, &ev, 1, nullptr, 0, nullptr);
+}
+inline void del(int hkq, int fd, int16_t filter) {
+  struct ::kevent ev{};
+  EV_SET(&ev, static_cast<uintptr_t>(fd), filter, EV_DELETE, 0, 0, nullptr);
+  ::kevent(hkq, &ev, 1, nullptr, 0, nullptr);
+}
+struct Ready { int idx; bool eof; int64_t data; uint32_t fflags; };
+inline int wait(int hkq, Ready* out, int max_ev) {
+  struct ::kevent evs[64];
+  if (max_ev > 64) max_ev = 64;
+  int n = ::kevent(hkq, nullptr, 0, evs, max_ev, nullptr);
+  for (int i = 0; i < n; ++i) {
+    out[i].idx = static_cast<int>(reinterpret_cast<uintptr_t>(evs[i].udata));
+    out[i].eof = (evs[i].flags & EV_EOF) != 0;
+    out[i].data = static_cast<int64_t>(evs[i].data);
+    out[i].fflags = evs[i].fflags;
+  }
+  return n;
+}
+}  // namespace host_kq_impl
+#undef EVFILT_READ
+#undef EVFILT_WRITE
+#undef EVFILT_VNODE
+#undef EVFILT_PROC
+#undef EVFILT_SIGNAL
+#undef EVFILT_TIMER
+#undef EVFILT_MACHPORT
+#undef EVFILT_FS
+#undef EVFILT_USER
+#undef EVFILT_VM
+#undef EVFILT_SOCK
+#undef EVFILT_MEMORYSTATUS
+#undef EVFILT_EXCEPT
+#undef EVFILT_WORKLOOP
+#undef EV_ADD
+#undef EV_DELETE
+#undef EV_ENABLE
+#undef EV_DISABLE
+#undef EV_ONESHOT
+#undef EV_CLEAR
+#undef EV_RECEIPT
+#undef EV_DISPATCH
+#undef EV_UDATA_SPECIFIC
+#undef EV_ERROR
+#undef EV_EOF
+#undef KEVENT_FLAG_IMMEDIATE
+#undef KEVENT_FLAG_ERROR_EVENTS
+#undef KEVENT_FLAG_STACK_DATA
+#undef KEVENT_FLAG_WORKQ
+#undef KEVENT_FLAG_WORKQ_MANAGER
+#undef KEVENT_FLAG_WORKLOOP
+#undef NOTE_TRIGGER
+#undef NOTE_EXIT
+#undef NOTE_FORK
+#undef NOTE_EXEC
+#undef NOTE_EXITSTATUS
+#endif
 
 #include <atomic>
 #include <new>
@@ -20,6 +95,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "os_compat.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -74,6 +150,10 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+#ifdef __APPLE__
+  int64_t host_data;
+  uint32_t host_fflags;
+#endif
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -90,7 +170,10 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // the eventfd that stands for this kqueue in the fd table
+  int fd;       // eventfd (Linux) or pipe read end (macOS) representing this kqueue in the fd table
+#ifdef __APPLE__
+  int wake_fd;  // pipe write end (macOS)
+#endif
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint16_t knote_head;  // 1-based head of knotes attached to this Kq (0 = empty)
@@ -236,11 +319,7 @@ pthread_t g_timer_thread;
 bool g_threads_started = false;
 
 uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
+  return os::mach_abs_time();
 }
 uint64_t ns_to_abs(uint64_t ns) { return ns * commpage::g_timebase_denom / commpage::g_timebase_numer; }
 
@@ -271,8 +350,13 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
+#ifdef __APPLE__
+  uint8_t one = 1;
+  if (q.wake_fd >= 0) { ssize_t r = write(q.wake_fd, &one, 1); (void)r; }
+#else
   uint64_t one = 1;
   if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
+#endif
 }
 
 void port_ready(uint64_t cookie) {
@@ -290,6 +374,24 @@ void port_ready(uint64_t cookie) {
 }
 
 void* epoll_main(void*) {
+#ifdef __APPLE__
+  host_kq_impl::Ready evs[64];
+  while (true) {
+    int n = host_kq_impl::wait(g_epoll, evs, 64);
+    if (n < 0) continue;
+    KevHold h;
+    for (int i = 0; i < n; ++i) {
+      int k = evs[i].idx;
+      if (k >= 0 && k < kMaxKnotes && g_knotes[k].used) {
+        g_knotes[k].in_epoll = false;  // EV_ONESHOT: re-armed after delivery
+        g_knotes[k].host_data = evs[i].data;
+        g_knotes[k].host_fflags = evs[i].fflags;
+        if (evs[i].eof) g_knotes[k].kev.flags |= EV_EOF;
+        activate(k);
+      }
+    }
+  }
+#else
   epoll_event evs[64];
   while (true) {
     int n = epoll_wait(g_epoll, evs, 64, -1);
@@ -304,6 +406,7 @@ void* epoll_main(void*) {
       }
     }
   }
+#endif
   return nullptr;
 }
 
@@ -483,7 +586,11 @@ void* proc_main(void*) {
 void start_threads() {
   if (g_threads_started) return;
   g_threads_started = true;
+#ifdef __APPLE__
+  g_epoll = host_kq_impl::create();
+#else
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
+#endif
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
@@ -494,14 +601,27 @@ void kick_timers() {
   queue_wake(&g_timer_seq, false);
 }
 
+bool is_host_fd_filter(int16_t filter) {
+#ifdef __APPLE__
+  return filter == EVFILT_READ || filter == EVFILT_WRITE ||
+         filter == EVFILT_SOCK || filter == EVFILT_EXCEPT;
+#else
+  return filter == EVFILT_READ || filter == EVFILT_WRITE;
+#endif
+}
+
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
   if (k.in_epoll) return;
+  int fd = static_cast<int>(k.kev.ident);
+#ifdef __APPLE__
+  host_kq_impl::arm(g_epoll, fd, k.kev.filter, k.kev.fflags, k.kev.data, i);
+#else
   epoll_event ev{};
   ev.events = (k.kev.filter == EVFILT_READ ? EPOLLIN | EPOLLRDHUP : EPOLLOUT) | EPOLLONESHOT;
   ev.data.u64 = static_cast<uint64_t>(i);
-  int fd = static_cast<int>(k.kev.ident);
   if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+#endif
   k.in_epoll = true;
 }
 
@@ -555,8 +675,13 @@ void drop(int i) {
     ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
     g_lock.lock();
   }
-  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && g_epoll >= 0)
+  if (is_host_fd_filter(k.kev.filter) && g_epoll >= 0) {
+#ifdef __APPLE__
+    host_kq_impl::del(g_epoll, static_cast<int>(k.kev.ident), k.kev.filter);
+#else
     epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(k.kev.ident), nullptr);
+#endif
+  }
   detach_knote(i);
 }
 
@@ -627,6 +752,10 @@ int apply(int kq, const Kev& c) {
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
+#ifdef __APPLE__
+      case EVFILT_SOCK:
+      case EVFILT_EXCEPT:
+#endif
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         epoll_arm(i);
         break;
@@ -683,7 +812,7 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_DISABLE) k.enabled = false;
   if (c.flags & EV_ENABLE) {
     k.enabled = true;
-    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) epoll_arm(i);
+    if (is_host_fd_filter(k.kev.filter)) epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
       temp_unlock();
@@ -723,11 +852,27 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
     case EVFILT_READ:
-    case EVFILT_WRITE: {
+    case EVFILT_WRITE:
+#ifdef __APPLE__
+    case EVFILT_SOCK:
+    case EVFILT_EXCEPT:
+#endif
+    {
+#ifdef __APPLE__
+      out->data = k.host_data;
+      if (k.kev.filter == EVFILT_READ && out->data == 0) {
+        int avail = 0;
+        if (ioctl(static_cast<int>(k.kev.ident), FIONREAD, &avail) == 0 && avail > 0) out->data = avail;
+      }
+      if (k.kev.filter == EVFILT_SOCK || k.kev.filter == EVFILT_EXCEPT) {
+        out->fflags = k.host_fflags;
+      }
+#else
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) ioctl(fd, FIONREAD, &avail);
       out->data = avail;
+#endif
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
     }
@@ -834,7 +979,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   } else if (k.kev.flags & (EV_DISPATCH | EV_ONESHOT)) {
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
-  } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) {
+  } else if (is_host_fd_filter(k.kev.filter)) {
     epoll_arm(i);
   }
   return true;
@@ -971,6 +1116,9 @@ int find_workloop(uint64_t id, bool create) {
       q.used = true;
       q.workq = false;
       q.fd = -1;
+#ifdef __APPLE__
+      q.wake_fd = -1;
+#endif
       q.knote_head = 0;
       q.waiters.store(0, std::memory_order_relaxed);
       q.wl_id = id;
@@ -1238,6 +1386,10 @@ void reset_after_fork() {
     Kq& q = g_kqs[i];
     if (!q.used) continue;
     if (q.fd >= 0) close(q.fd);
+#ifdef __APPLE__
+    if (q.wake_fd >= 0) close(q.wake_fd);
+    q.wake_fd = -1;
+#endif
     q.used = false;
     q.workq = false;
     q.fd = -1;
@@ -1268,8 +1420,21 @@ trap::Sys kqueue_create() {
   start_threads();
   for (int i = 0; i < kMaxKqs; ++i) {
     if (g_kqs[i].used) continue;
+#ifdef __APPLE__
+    int pfd[2];
+    if (pipe(pfd) != 0) return trap::Sys::fail(d::EMFILE_);
+    os::set_cloexec(pfd[0]);
+    os::set_nonblock(pfd[0]);
+    int wake = fcntl(pfd[1], F_DUPFD_CLOEXEC, 900);
+    close(pfd[1]);
+    if (wake < 0) { close(pfd[0]); return trap::Sys::fail(d::EMFILE_); }
+    os::set_nonblock(wake);
+    int fd = pfd[0];
+    g_kqs[i].wake_fd = wake;
+#else
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd < 0) return trap::Sys::fail(d::EMFILE_);
+#endif
     g_kqs[i].used = true;
     g_kqs[i].workq = false;
     g_kqs[i].fd = fd;
@@ -1279,6 +1444,22 @@ trap::Sys kqueue_create() {
     return trap::Sys::ok(static_cast<uint64_t>(fd));
   }
   return trap::Sys::fail(d::ENOMEM_);
+}
+
+void on_close(int fd) {
+  if (fd < 0 || !g_threads_started) return;
+  KevHold h;
+  int kq = kq_from_fd(fd);
+  if (kq < 0) return;
+  while (g_kqs[kq].knote_head) drop(g_kqs[kq].knote_head - 1);
+#ifdef __APPLE__
+  if (g_kqs[kq].wake_fd >= 0) {
+    close(g_kqs[kq].wake_fd);
+    g_kqs[kq].wake_fd = -1;
+  }
+#endif
+  g_kqs[kq].used = false;
+  g_kqs[kq].fd = -1;
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)

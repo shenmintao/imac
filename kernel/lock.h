@@ -3,8 +3,6 @@
 // A small lock for kernel tables, usable from the trap handler (guest code never
 // holds it, so a guest thread cannot be interrupted while holding it).
 #pragma once
-#include <linux/futex.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -12,18 +10,19 @@
 #include <ctime>
 
 #include "log.h"
+#include "os_compat.h"
 
 namespace idroid {
 
 inline long futex_call(void* addr, int op, int val, const struct timespec* ts = nullptr) {
-  return syscall(SYS_futex, addr, op, val, ts, nullptr, 0);
+  return os::futex(addr, op, val, ts);
 }
 
 class Lock {
  public:
   void lock() {
     int c = 0;
-    if (s_.compare_exchange_strong(c, 1, std::memory_order_acquire)) { owner_ = gettid(); return; }
+    if (s_.compare_exchange_strong(c, 1, std::memory_order_acquire)) { owner_ = os::gettid(); return; }
     if (c != 2) c = s_.exchange(2, std::memory_order_acquire);
     int waits = 0;
     while (c != 0) {
@@ -31,10 +30,10 @@ class Lock {
       struct timespec ts{5, 0};
       if (futex_call(&s_, FUTEX_WAIT_PRIVATE, 2, &ts) != 0 && errno == ETIMEDOUT && ++waits == 1)
         logf("ikernel: kernel lock %p held > 5 s by tid %d (waiter tid %d)", static_cast<void*>(this),
-             owner_.load(), static_cast<int>(gettid()));
+             owner_.load(), static_cast<int>(os::gettid()));
       c = s_.exchange(2, std::memory_order_acquire);
     }
-    owner_ = gettid();
+    owner_ = os::gettid();
   }
   void unlock() {
     owner_ = 0;

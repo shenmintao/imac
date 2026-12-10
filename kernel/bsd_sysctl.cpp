@@ -2,15 +2,19 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory.
-#include <sys/sysinfo.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include <cstring>
 #include <ctime>
 
 #include "darwin.h"
 #include "log.h"
+#include "os_compat.h"
 #include "trap.h"
+#include "vm.h"
 
 namespace idroid::trap {
 namespace {
@@ -36,11 +40,7 @@ struct Entry {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-int64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<int64_t>(si.totalram) * si.mem_unit;
-}
+int64_t memsize() { return static_cast<int64_t>(os::total_ram()); }
 
 Value str(const char* s) { return {T::kStr, s}; }
 Value i32(int64_t v) { return {T::kI32, nullptr, v}; }
@@ -65,7 +65,7 @@ const Entry kEntries[] = {
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
-    {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
+    {"kern.usrstack64", {1, 59}, [] { return i64(static_cast<int64_t>(vm::kStackTop)); }},
     {"kern.osversion", {1, 65}, [] { return str("24B156"); }},
     {"kern.osproductversion", {0}, [] { return str("27.2.1"); }},
     {"kern.osproductversioncompat", {0}, [] { return str("27.2.1"); }},
@@ -130,7 +130,7 @@ const Entry kEntries[] = {
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
-    {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
+    {"hw.tbfrequency", {0}, [] { return i64(static_cast<int64_t>(os::timebase_freq())); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str("D27"); }},
     {"hw.product", {0}, [] { return str("iPhone14,7"); }},
@@ -152,7 +152,17 @@ const Entry kEntries[] = {
     {"vm.page_free_count", {0}, [] { return i32(100000); }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
+#ifdef __APPLE__
+    {"vm.malloc_ranges", {0}, [] {
+       static char buf[96];
+       snprintf(buf, sizeof buf, "0x%llx:0x%llx 0x%llx:0x%llx",
+                (unsigned long long)vm::g_mr0.lo, (unsigned long long)vm::g_mr0.hi,
+                (unsigned long long)vm::g_mr1.lo, (unsigned long long)vm::g_mr1.hi);
+       return str(buf);
+     }},
+#else
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},
+#endif
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
@@ -248,6 +258,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+#ifdef __APPLE__
+    if (nl >= 4 && memcmp(nm, "net.", 4) == 0) {
+      int mib[2] = {0, 3};
+      int r = ::sysctl(mib, 2, reinterpret_cast<void*>(a[2]), reinterpret_cast<size_t*>(a[3]),
+                       const_cast<char*>(nm), nl);
+      return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok();
+    }
+#endif
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -293,6 +311,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+#ifdef __APPLE__
+    if (n >= 2 && name[0] == CTL_NET) {
+      if (a[4]) return Sys::ok();  // ignore writes to host network sysctls
+      int r = ::sysctl(const_cast<int*>(name), n, reinterpret_cast<void*>(a[2]),
+                       reinterpret_cast<size_t*>(a[3]), nullptr, 0);
+      return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok();
+    }
+#endif
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
@@ -309,6 +335,19 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+#ifdef __APPLE__
+  if (a[1] >= 4 && memcmp(nm, "net.", 4) == 0) {
+    if (a[4]) return Sys::ok();  // ignore writes to host network sysctls
+    char cname[128];
+    if (a[1] < sizeof cname) {
+      memcpy(cname, nm, a[1]);
+      cname[a[1]] = '\0';
+      int r = ::sysctlbyname(cname, reinterpret_cast<void*>(a[2]),
+                             reinterpret_cast<size_t*>(a[3]), nullptr, 0);
+      return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok();
+    }
+  }
+#endif
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

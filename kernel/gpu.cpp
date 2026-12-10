@@ -22,6 +22,7 @@
 #include "gpu_link.h"
 #include "iosurface.h"
 #include "log.h"
+#include "os_compat.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -181,6 +182,23 @@ std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 int dial() {
+#ifdef __APPLE__
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  os::set_cloexec(fd);
+  os::set_nosigpipe(fd);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::string path = g_host[0] == '@' ? ("/tmp/" + g_host.substr(1)) : g_host;
+  if (path.size() >= sizeof(addr.sun_path)) { ::close(fd); return -1; }
+  memcpy(addr.sun_path, path.data(), path.size() + 1);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+#else
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
   sockaddr_un addr{};
@@ -194,6 +212,7 @@ int dial() {
     return -1;
   }
   return fd;
+#endif
 }
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
@@ -202,6 +221,12 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
               std::vector<uint8_t>& bytes, int* passed = nullptr) {
   iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
+  std::vector<uint8_t> packet(sizeof rp + gpulink::kStructMax);
+  int got = -1;
+#ifdef __APPLE__
+  if (!os::send_packet(fd, out, rq.struct_in_size ? 2 : 1)) return false;
+  ssize_t n = os::recv_packet(fd, packet.data(), packet.size(), &got);
+#else
   msghdr msg{};
   msg.msg_iov = out;
   msg.msg_iovlen = rq.struct_in_size ? 2 : 1;
@@ -209,7 +234,6 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-  std::vector<uint8_t> packet(sizeof rp + gpulink::kStructMax);
   iovec in = {packet.data(), packet.size()};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
@@ -219,9 +243,9 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   reply.msg_controllen = sizeof control;
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR);
-  int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+#endif
   bool ok = n >= static_cast<ssize_t>(sizeof rp);
   if (ok) {
     memcpy(&rp, packet.data(), sizeof rp);

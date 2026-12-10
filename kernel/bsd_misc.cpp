@@ -7,8 +7,14 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstdio>
-#include <sys/syscall.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#else
+#include <sys/syscall.h>
+#endif
 
 #include <atomic>
 #include <cstring>
@@ -16,8 +22,11 @@
 #include "darwin.h"
 #include "ipc.h"
 #include "log.h"
+#include "os_compat.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
 #include "trap.h"
 #include "gen/trap_names.inc"
 
@@ -85,9 +94,93 @@ FileportTable* fileports() {
   return t;
 }
 
+#ifdef __APPLE__
+// Per-process SCM_RIGHTS FD broker so fileport_makefd can duplicate any fd from another
+// ikernel process without Linux pidfd_getfd.
+int g_fp_broker_pid = 0;
+
+void fp_broker_path(int pid, char* out, size_t cap) {
+  snprintf(out, cap, "%s/fp-%d.sock", path::shm_dir(), pid);
+}
+
+void* fp_broker_main(void* arg) {
+  int ls = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  for (;;) {
+    int c = accept(ls, nullptr, nullptr);
+    if (c < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    os::set_cloexec(c);
+    os::set_nosigpipe(c);
+    int req_fd = -1;
+    if (read(c, &req_fd, sizeof(req_fd)) == sizeof(req_fd) && req_fd >= 0) {
+      uint8_t ok = 1;
+      iovec iov = {&ok, 1};
+      os::send_packet(c, &iov, 1, req_fd);
+    }
+    close(c);
+  }
+  close(ls);
+  return nullptr;
+}
+
+void ensure_fp_broker() {
+  int pid = getpid();
+  if (g_fp_broker_pid == pid) return;
+  g_fp_broker_pid = pid;
+  mkdir(path::shm_dir(), 0777);
+  char sp[path::kMax + 64];
+  fp_broker_path(pid, sp, sizeof sp);
+  unlink(sp);
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (ls < 0) return;
+  os::set_cloexec(ls);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sp);
+  if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(ls, 16) != 0) {
+    close(ls);
+    return;
+  }
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  create_host_thread(&t, &attr, fp_broker_main, reinterpret_cast<void*>(static_cast<intptr_t>(ls)));
+  pthread_attr_destroy(&attr);
+}
+
+int fetch_remote_fd(int host_pid, int remote_fd) {
+  char sp[path::kMax + 64];
+  fp_broker_path(host_pid, sp, sizeof sp);
+  int c = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (c < 0) return -1;
+  os::set_cloexec(c);
+  os::set_nosigpipe(c);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sp);
+  if (connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+    close(c);
+    return -1;
+  }
+  int got_fd = -1;
+  if (write(c, &remote_fd, sizeof(remote_fd)) == sizeof(remote_fd)) {
+    uint8_t ok = 0;
+    os::recv_packet(c, &ok, 1, &got_fd);
+  }
+  close(c);
+  return got_fd;
+}
+#endif
+
 Sys fileport_makeport(int fd, uint64_t name_out) {
   FileportTable* t = fileports();
   if (!t) return Sys::fail(d::ENOMEM_);
+#ifdef __APPLE__
+  ensure_fp_broker();
+#endif
   int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
   if (keep < 0) return Sys::fail(d::err(errno));
   uint32_t idx;
@@ -114,6 +207,10 @@ Sys fileport_makefd(uint32_t name) {
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
   } else {
+#ifdef __APPLE__
+    fd = fetch_remote_fd(fp.host_pid, fp.fd);
+    if (fd >= 0) fcntl(fd, F_SETFD, 0);
+#else
     int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
     if (pfd >= 0) {
       fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
@@ -125,6 +222,7 @@ Sys fileport_makefd(uint32_t name) {
       fd = open(p, O_RDWR);
       if (fd < 0) fd = open(p, O_RDONLY);
     }
+#endif
   }
   if (fd < 0) {
     ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));

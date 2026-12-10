@@ -3,12 +3,19 @@
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES CXX ASM)
 
-# Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
-                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+if(APPLE)
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
+                      -fno-stack-protector)
+  set(IDROID_PLATFORM_SRCS kernel/entry_macos.S kernel/os_compat_macos.cpp)
+else()
+  # Android arm64: configure with the NDK toolchain (scripts/build.sh).
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
+                      -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+  set(IDROID_PLATFORM_SRCS kernel/entry.S)
+endif()
 
 add_executable(ikernel
   kernel/main.cpp
@@ -20,7 +27,7 @@ add_executable(ikernel
   kernel/path.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
-  kernel/entry.S
+  ${IDROID_PLATFORM_SRCS}
   kernel/trap.cpp
   kernel/bsd.cpp
   kernel/bsd_sysctl.cpp
@@ -42,4 +49,6 @@ add_executable(ikernel
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+if(NOT APPLE)
+  target_link_options(ikernel PRIVATE -static)
+endif()

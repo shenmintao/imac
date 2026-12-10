@@ -2,9 +2,7 @@
 
 #include "threads.h"
 
-#include <linux/futex.h>
 #include <pthread.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -16,6 +14,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "os_compat.h"
 #include "signals.h"
 #include "vm.h"
 #include "ipc.h"
@@ -63,7 +62,11 @@ void* host_thread_main(void* arg) {
     }
     (void)first;
   }
+#ifdef __APPLE__
+  idroid_set_guest_tsd(th, s.regs.x18);
+#else
   th->tsd = s.regs.x18;
+#endif
   set_port_slot(s.regs);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
@@ -295,13 +298,17 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
-  auto& m = c.uc->uc_mcontext;
-  for (int i = 0; i < 31; ++i) m.regs[i] = 0;
-  for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
-  m.regs[18] = r.x18;
-  m.sp = r.sp;
-  m.pc = r.pc;
+  uint64_t* regs = os::uc_regs(c.uc);
+  for (int i = 0; i < 31; ++i) regs[i] = 0;
+  for (int i = 0; i < 8; ++i) regs[i] = r.x[i];
+  regs[18] = r.x18;
+  os::uc_sp(c.uc) = r.sp;
+  os::uc_pc(c.uc) = r.pc;
+#ifdef __APPLE__
+  idroid_set_guest_tsd(c.th, r.x18);
+#else
   c.th->tsd = r.x18;
+#endif
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
 }
 
@@ -382,6 +389,7 @@ void reset_after_fork() {
   g_npending = 0;
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
+  g_manager_busy.store(false);
   threads_retired_reset();
   for (auto& sm : g_sems)
     if (sm.used) sm.used = false;
@@ -451,7 +459,11 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
     ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
     ipc::port_deallocate(static_cast<uint32_t>(a[2]));
   }
+#ifdef __APPLE__
+  if (pthread_main_np() != 0) {
+#else
   if (gettid() == getpid()) {
+#endif
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.
     while (true) pause();
