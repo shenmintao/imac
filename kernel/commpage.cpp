@@ -35,6 +35,9 @@ uint64_t cntvct() {
   return v;
 }
 
+const uint64_t host_frequency = cntfrq();
+const uint64_t boot_counter = cntvct();
+
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
   unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
@@ -72,22 +75,28 @@ uint64_t capabilities(int ncpu) {
 
 }  // namespace
 
-uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
+uint64_t frequency() { return kFrequency; }
+
+uint64_t absolute_time() {
+#ifdef __APPLE__
+  return os::mach_abs_time();
+#else
+  const uint64_t elapsed = cntvct() - boot_counter;
+  if (host_frequency == kFrequency) return kFrequency + elapsed;
+  return kFrequency + elapsed / host_frequency * kFrequency +
+         elapsed % host_frequency * kFrequency / host_frequency;
+#endif
+}
 
 void install() {
 #ifdef __APPLE__
   // macOS XNU natively maps the compatible 64-bit commpages at 0xFFFFFC000 and 0xFFFFF4000.
-  // Use host mach_timebase_info() rather than cntfrq_el0 (on Apple M4 cntfrq_el0 is 1 GHz
-  // while the XNU mach_absolute_time() timebase is 125/3 = 24 MHz).
-  os::timebase_info(&g_timebase_numer, &g_timebase_denom);
+  // Apple Silicon mach_absolute_time() uses timebase 125/3 (24 MHz), matching the A15 guest.
+  uint64_t numer = 0, denom = 0;
+  os::timebase_info(&numer, &denom);
   ILOG(kLoad, "commpage native macOS XNU timebase %llu/%llu",
-       (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);
+       (unsigned long long)numer, (unsigned long long)denom);
 #else
-  uint64_t f = cntfrq();
-  uint64_t a = 1000000000ull, b = f;
-  while (b) { uint64_t t = a % b; a = b; b = t; }
-  g_timebase_numer = 1000000000ull / a;
-  g_timebase_denom = f / a;
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
     if (mmap(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
@@ -120,21 +129,23 @@ void install() {
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
   }
-  // One offset for every process (fork inherits it): absolute time is system-wide.
-  static uint64_t s_offset = static_cast<uint64_t>(-static_cast<int64_t>(cntvct())) + f;
-  put<uint64_t>(rw, 0x088, s_offset);
-  put<uint8_t>(rw, 0x090, 1);                          // USER_TIMEBASE_SPEC: isb; mrs cntvct
+  // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
+  // Only let the guest read the hardware counter directly when its frequency matches.
+  const bool direct = host_frequency == kFrequency;
+  put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
+  put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
   put<uint64_t>(rw, 0x098, 0);                         // continuous == absolute (no sleep)
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
-  put<uint64_t>(rw, 0x0A0, static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000 - 1000000);
+  const uint64_t wall_us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
+  put<uint64_t>(rw, 0x0A0, wall_us - absolute_time() / (kFrequency / 1000000));
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
   mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
-       (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);
+       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
 #endif
 }
 

@@ -87,7 +87,7 @@ BUILT_BACKEND="$(cat "$BACKEND_STAMP" 2>/dev/null || true)"
 
 if [ ! -d "$VGPU_SRC/.git" ]; then
   echo "==> Fetching reims-vgpu and metal2vulkan sources..."
-  "$REPO/scripts/gpu-sources.sh"
+  "$REPO/scripts/gpu-sources.sh" reims-vgpu metal2vulkan
 fi
 
 if [ "$REBUILD_VGPU" = 1 ] || [ ! -f "$VGPU_LIB" ] || [ "$BUILT_BACKEND" != "$BACKEND" ] || { [ "$BACKEND" = vulkan ] && [ ! -f "$VGPU_COMPILE" ]; }; then
@@ -95,7 +95,7 @@ if [ "$REBUILD_VGPU" = 1 ] || [ ! -f "$VGPU_LIB" ] || [ "$BUILT_BACKEND" != "$BA
     echo "==> Building reims-vgpu (Rust release, native Apple Silicon Metal)..."
     (
       cd "$VGPU_SRC"
-      cargo build --release -p reims-vgpu-c \
+      RVG_COMMITTED_METALLIBS=1 cargo build --release -p reims-vgpu-c \
         --no-default-features --features reims-vgpu-c/metal
     )
     cp "$VGPU_SRC/target/release/libreims_vgpu_c.dylib" "$VGPU_LIB"
@@ -108,9 +108,9 @@ if [ "$REBUILD_VGPU" = 1 ] || [ ! -f "$VGPU_LIB" ] || [ "$BUILT_BACKEND" != "$BA
     echo "==> Building reims-vgpu + metal2vulkan (Rust release, KosmicKrisp Vulkan)..."
     (
       cd "$VGPU_SRC"
-      cargo build --release -p reims-vgpu-c -p reims-vgpu-vulkan \
+      RVG_COMMITTED_METALLIBS=1 cargo build --release -p reims-vgpu-c -p reims-vgpu-vulkan \
         --no-default-features --features reims-vgpu-c/vulkan --bin reims-vgpu-compile
-      cargo build --release -p reims-vgpu-c \
+      RVG_COMMITTED_METALLIBS=1 cargo build --release -p reims-vgpu-c \
         --no-default-features --features reims-vgpu-c/vulkan
     )
     cp "$VGPU_SRC/target/release/libreims_vgpu_c.dylib" "$VGPU_LIB"

@@ -135,3 +135,9 @@ void fast_svc_reset_sites(uint32_t keep_count);
 uint32_t fast_svc_site_count();
 }  // namespace idroid
 #endif
+// Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S / entry_macos.S).
+// Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired);
+extern "C" char idroid_guest_cas32_fault_lo[];
+extern "C" char idroid_guest_cas32_fault_hi[];
+extern "C" char idroid_guest_cas32_recover[];

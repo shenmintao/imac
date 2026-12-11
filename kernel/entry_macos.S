@@ -270,3 +270,30 @@ _idroid_signal_entry:
 2:  ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #64
     ret
+
+// int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
+// Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.
+// Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+    .globl _idroid_guest_cas32
+    .globl _idroid_guest_cas32_fault_lo
+    .globl _idroid_guest_cas32_fault_hi
+    .globl _idroid_guest_cas32_recover
+_idroid_guest_cas32:
+    ldr  w3, [x1]
+_idroid_guest_cas32_fault_lo:
+1:  ldaxr w4, [x0]
+    cmp  w4, w3
+    b.ne 2f
+    stlxr w5, w2, [x0]
+_idroid_guest_cas32_fault_hi:
+    cbnz w5, 1b
+    mov  w0, #1
+    ret
+2:  clrex
+    str  w4, [x1]
+    mov  w0, #0
+    ret
+_idroid_guest_cas32_recover:
+    clrex
+    mov  w0, #-1
+    ret

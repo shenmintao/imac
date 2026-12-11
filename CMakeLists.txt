@@ -25,11 +25,13 @@ add_executable(ikernel
   kernel/loader.cpp
   kernel/commpage.cpp
   kernel/path.cpp
+  kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
   ${IDROID_PLATFORM_SRCS}
   kernel/trap.cpp
   kernel/bsd.cpp
+  kernel/bsd_fd.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp

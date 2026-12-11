@@ -1,0 +1,601 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid macOS <idroid@localhost>
+Date: Fri, 11 Dec 2026 22:29:16 +0800
+Subject: [PATCH] macOS: native Apple Silicon Metal backend and host
+ display/region glue
+
+---
+ Cargo.lock                                    | 15 +++
+ crates/reims-vgpu-c/Cargo.toml                |  1 +
+ crates/reims-vgpu-c/src/lib.rs                |  7 ++
+ crates/reims-vgpu-vulkan/src/os.rs            |  4 +-
+ crates/reims-vgpu-vulkan/src/os/macos.rs      |  1 +
+ crates/reims-vgpu-vulkan/src/os/macos/vm.rs   | 92 +++++++++++++++++
+ .../src/native/macos/metal_surface.rs         |  4 +
+ .../src/native/macos/view.rs                  |  6 +-
+ crates/reims-vgpu-window/src/present.rs       |  5 +
+ crates/reims-vgpu/Cargo.toml                  |  5 +
+ crates/reims-vgpu/src/graphics.rs             |  9 ++
+ .../reims-vgpu/src/graphics/metal_window.rs   | 98 +++++++++++++++++++
+ crates/reims-vgpu/src/lib.rs                  |  7 ++
+ crates/reims-vgpu/src/platform.rs             |  2 +
+ crates/reims-vgpu/src/platform/metal.rs       | 80 +++++++++++++++
+ crates/reims-vgpu/src/platform/rt.rs          |  2 +-
+ crates/reims-vgpu/src/singleton.rs            | 15 +++
+ 17 files changed, 348 insertions(+), 5 deletions(-)
+ create mode 100644 crates/reims-vgpu/src/graphics/metal_window.rs
+ create mode 100644 crates/reims-vgpu/src/platform/metal.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index bbbf065bed535e7bc6971d11cebe91bab5074f6e..56a864ca529d52637c8e3744037084af6d91e5c4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -418,6 +418,7 @@ dependencies = [
+  "objc2-metal",
+  "parking_lot",
+  "reims-vgpu-graphics",
++ "reims-vgpu-metal",
+  "reims-vgpu-video",
+  "reims-vgpu-video-conformance",
+  "reims-vgpu-vulkan",
+@@ -454,6 +455,20 @@ dependencies = [
+  "zerocopy",
+ ]
+ 
++[[package]]
++name = "reims-vgpu-metal"
++version = "0.1.0"
++dependencies = [
++ "block2",
++ "libc",
++ "log",
++ "objc2",
++ "objc2-foundation",
++ "objc2-metal",
++ "parking_lot",
++ "reims-vgpu-vulkan",
++]
++
+ [[package]]
+ name = "reims-vgpu-video"
+ version = "0.1.0"
+diff --git a/crates/reims-vgpu-c/Cargo.toml b/crates/reims-vgpu-c/Cargo.toml
+index e5725f9fa89db1de0f1b416199893d847192ad9c..58572fcb9e0dbc7cb5d003fb6981ce162333736b 100644
+--- a/crates/reims-vgpu-c/Cargo.toml
++++ b/crates/reims-vgpu-c/Cargo.toml
+@@ -21,6 +21,7 @@ macos-sdl = ["reims-vgpu/macos-sdl"]
+ # Kept for the builds that name it (`--features vulkan`): every handle is made on `RtPlatform`
+ # with or without it (`Plat`, `lib.rs`).
+ vulkan = ["reims-vgpu/vulkan"]
++metal = ["reims-vgpu/metal"]
+ 
+ [dependencies]
+ reims-vgpu.workspace = true
+diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+index bfdd0480a9fa48509de238b6cf0cbbaa4d8a410d..c2c8c35b1cdafaefa43c4dd15b2baeecd3d15466 100644
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -69,3 +69,10 @@ pub(crate) fn null_handle(call: &'static str) -> ! {
+         call,
+     })
+ }
++
++/// Duplicates the file descriptor of the macOS shared graphics region, or returns -1.
++#[cfg(target_os = "macos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_macos_region_fd() -> i32 {
++    reims_vgpu_vulkan::os::last_region_fd()
++}
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0a1bad855d5019f66f1d543b08b72c6bad45e5cb..34acb1cf7869e9bf63cc52c152fa43fcdc515c9a 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -58,8 +58,10 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
+ /// A graphics device's region in a shared mapping of a memfd of the library's, registered in the
+ /// backing table, so a device that takes no pointer to it imports dma-bufs of its pages, on Linux
+ /// (`os/linux/vm.rs`).
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+ pub use host_os::RegionMemory;
++#[cfg(target_os = "macos")]
++pub use host_os::last_region_fd;
+ #[cfg(test)]
+ pub(crate) use host_os::allocate_aliasable;
+ /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
+diff --git a/crates/reims-vgpu-vulkan/src/os/macos.rs b/crates/reims-vgpu-vulkan/src/os/macos.rs
+index adc14ad6e96a4710d81cdaae5796bf38c87c16ae..8e2c7b35006aa7c8ca31348e8a94b4ef6e9c3526 100644
+--- a/crates/reims-vgpu-vulkan/src/os/macos.rs
++++ b/crates/reims-vgpu-vulkan/src/os/macos.rs
+@@ -25,6 +25,7 @@ use crate::core::platform::os::vm::{HostAddr, HostVm as _, KernReturn};
+ use self::clock::MacClock;
+ use self::threads::MacThreads;
+ use self::vm::MacVm;
++pub use self::vm::{RegionMemory, last_region_fd};
+ 
+ pub(crate) use rt_driver::rt_instance;
+ pub(crate) use thread_times::thread_times;
+diff --git a/crates/reims-vgpu-vulkan/src/os/macos/vm.rs b/crates/reims-vgpu-vulkan/src/os/macos/vm.rs
+index c66d846e4e3c40e409fc0ea1795a4cc26968c99c..4f5225e9d5692b551f3c5fbd72e17d1395724625 100644
+--- a/crates/reims-vgpu-vulkan/src/os/macos/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/macos/vm.rs
+@@ -170,6 +170,98 @@ impl crate::core::platform::os::vm::HostVm for MacVm {
+     }
+ }
+ 
++
++static LAST_REGION_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
++
++/// Duplicates the file descriptor of the most recently created macOS RegionMemory, or -1.
++pub fn last_region_fd() -> i32 {
++    let fd = LAST_REGION_FD.load(std::sync::atomic::Ordering::Acquire);
++    if fd < 0 {
++        return -1;
++    }
++    // SAFETY: fd is owned by the live RegionMemory while stored in LAST_REGION_FD.
++    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) }
++}
++
++/// Shared file-backed region mapping on macOS so gpu-host can pass its fd via SCM_RIGHTS.
++pub struct RegionMemory {
++    base: *mut u8,
++    len: usize,
++    fd: i32,
++}
++
++// SAFETY: RegionMemory owns its shared mapping and file descriptor until drop.
++unsafe impl Send for RegionMemory {}
++// SAFETY: concurrent reads/writes inside the shared region are synchronized by ring atomics.
++unsafe impl Sync for RegionMemory {}
++
++impl RegionMemory {
++    /// Creates a new shared file-backed region mapping of `len` bytes.
++    pub fn new(len: u64) -> Option<RegionMemory> {
++        let page = 0x4000u64;
++        let aligned = len.checked_add(page - 1)? & !(page - 1);
++        if aligned == 0 {
++            return None;
++        }
++        let len_usize = usize::try_from(aligned).ok()?;
++        let len_off = libc::off_t::try_from(aligned).ok()?;
++        let mut tmpl = *b"/tmp/reims-region.XXXXXX\0";
++        // SAFETY: tmpl is a mutable NUL-terminated template string.
++        let fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr().cast()) };
++        if fd < 0 {
++            return None;
++        }
++        // SAFETY: unlinking an open temp file keeps the backing inode alive until all fds close.
++        unsafe {
++            libc::unlink(tmpl.as_ptr().cast());
++            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
++            if libc::ftruncate(fd, len_off) != 0 {
++                libc::close(fd);
++                return None;
++            }
++            let ptr = libc::mmap(
++                std::ptr::null_mut(),
++                len_usize,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                fd,
++                0,
++            );
++            if ptr == libc::MAP_FAILED {
++                libc::close(fd);
++                return None;
++            }
++            LAST_REGION_FD.store(fd, std::sync::atomic::Ordering::Release);
++            Some(RegionMemory {
++                base: ptr.cast(),
++                len: len_usize,
++                fd,
++            })
++        }
++    }
++
++    /// Returns the base address of the shared region mapping.
++    pub fn base(&self) -> *mut u8 {
++        self.base
++    }
++}
++
++impl Drop for RegionMemory {
++    fn drop(&mut self) {
++        let _ = LAST_REGION_FD.compare_exchange(
++            self.fd,
++            -1,
++            std::sync::atomic::Ordering::AcqRel,
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        // SAFETY: releases the mapping and fd created in RegionMemory::new.
++        unsafe {
++            libc::munmap(self.base.cast(), self.len);
++            libc::close(self.fd);
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+ 
+diff --git a/crates/reims-vgpu-window/src/native/macos/metal_surface.rs b/crates/reims-vgpu-window/src/native/macos/metal_surface.rs
+index c24f012e77be436e8c10585a6726183a2ff329e8..53eed0ffd0e8975aee11dca4a84b1c0b6c5ada06 100644
+--- a/crates/reims-vgpu-window/src/native/macos/metal_surface.rs
++++ b/crates/reims-vgpu-window/src/native/macos/metal_surface.rs
+@@ -28,6 +28,10 @@ use crate::present::VulkanTarget;
+ pub(crate) struct LayerTarget<'a>(pub(crate) &'a LayerRef);
+ 
+ impl VulkanTarget for LayerTarget<'_> {
++    fn metal_layer(&self) -> Option<*const c_void> {
++        Some(self.0.as_ptr())
++    }
++
+     /// A surface of the layer (`vkCreateMetalSurfaceEXT`, which `get_instance_proc_addr` looks up
+     /// on `instance`): `None` where the instance has no such command (its loader lists no
+     /// `VK_EXT_metal_surface`) or makes none, which is logged.
+diff --git a/crates/reims-vgpu-window/src/native/macos/view.rs b/crates/reims-vgpu-window/src/native/macos/view.rs
+index 55a73080932823ad3a2241046fcb9be31b9b21a2..fc571634659dfb48c83febf71104294811feab12 100644
+--- a/crates/reims-vgpu-window/src/native/macos/view.rs
++++ b/crates/reims-vgpu-window/src/native/macos/view.rs
+@@ -328,7 +328,7 @@ impl DisplayView {
+             (bounds.width, bounds.height),
+             scale,
+             insets,
+-            ivars.window.mode(),
++            ivars.window.mode().or_else(|| ivars.window.offered()),
+         );
+         let layer = &ivars.layer;
+         if msg::get("contentsScale", || layer.contentsScale()) != scale {
+@@ -481,7 +481,7 @@ impl DisplayView {
+         ViewContext {
+             point,
+             image: self.ivars().layout.get().image,
+-            guest: self.ivars().window.mode(),
++            guest: self.ivars().window.mode().or_else(|| self.ivars().window.offered()),
+             window_is_key,
+             cursor: self.ivars().window.shown_cursor_at(),
+         }
+@@ -494,7 +494,7 @@ impl DisplayView {
+         ViewContext {
+             point: None,
+             image: self.ivars().layout.get().image,
+-            guest: self.ivars().window.mode(),
++            guest: self.ivars().window.mode().or_else(|| self.ivars().window.offered()),
+             window_is_key,
+             cursor: self.ivars().window.shown_cursor_at(),
+         }
+diff --git a/crates/reims-vgpu-window/src/present.rs b/crates/reims-vgpu-window/src/present.rs
+index 135745dd660bc360e55a5a369fb3588c85281574..26363bf8b651340307491aa28458b1c7ca9605ea 100644
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -121,6 +121,11 @@ pub trait VulkanTarget {
+     fn compositor_device(&self) -> Option<(u32, u32)> {
+         None
+     }
++
++    /// Raw `CAMetalLayer *` on macOS for native Metal presentation without Vulkan swapchains.
++    fn metal_layer(&self) -> Option<*const std::ffi::c_void> {
++        None
++    }
+ }
+ 
+ /// A render thread's presenter, made of the sink at the first draw and made again after one ends,
+diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
+index 1727525d8348db452d6c649a911c3468e3b8cfbc..cffa44f2e4051b30b1b523d6edd0d00828a56a1a 100644
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -19,6 +19,8 @@ testkit = ["reims-vgpu-vulkan/testkit", "reims-vgpu-video/testkit"]
+ # Kept for the builds that name it (`--features vulkan`): the Vulkan platform is the library's only
+ # one, everywhere, so the feature changes nothing.
+ vulkan = []
++# Native Apple Silicon Metal backend on macOS (no Vulkan / KosmicKrisp / metal2vulkan).
++metal = ["dep:reims-vgpu-metal"]
+ 
+ [dependencies]
+ reims-vgpu-window.workspace = true
+@@ -81,6 +83,9 @@ windows-sys = { workspace = true, features = [
+     "Win32_System_WindowsProgramming",
+ ] }
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++reims-vgpu-metal = { path = "../../../../../gpu/metal", optional = true }
++
+ # The decoder's tests of Metal's own stitched functions (`graphics::decode`); `entry`'s tests read
+ # retain counts with `objc2`.
+ [target.'cfg(target_os = "macos")'.dev-dependencies]
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 2579337dac3af427f1c5a9b40603b40e7a4a206b..8da5f890ce4c8b979eafb872a13b42307a43533a 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -201,6 +201,8 @@ mod guest_drivers;
+ mod nvidia;
+ mod present;
+ mod read;
++#[cfg(all(target_os = "macos", feature = "metal"))]
++mod metal_window;
+ mod rt_window;
+ mod sink;
+ mod slow_answers;
+@@ -7218,6 +7220,13 @@ fn scanout_sink<P: ApiPlatform>(
+ ) -> Option<Arc<dyn FrameSink>> {
+     let any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(platform) as _;
+     let presented_any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(presented) as _;
++    #[cfg(all(target_os = "macos", feature = "metal"))]
++    if let (Ok(metal), Ok(presented)) = (
++        Arc::clone(&any).downcast::<reims_vgpu_metal::MetalPlatform>(),
++        Arc::clone(&presented_any).downcast::<Presented<reims_vgpu_metal::MetalPlatform>>(),
++    ) {
++        return metal_window::sink(metal, region, shown, &presented);
++    }
+     if let (Ok(rt), Ok(presented)) = (
+         Arc::clone(&any).downcast::<reims_vgpu_vulkan::RtPlatform>(),
+         Arc::clone(&presented_any).downcast::<Presented<reims_vgpu_vulkan::RtPlatform>>(),
+diff --git a/crates/reims-vgpu/src/graphics/metal_window.rs b/crates/reims-vgpu/src/graphics/metal_window.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b14bfc4c6add4726fc86c678d46d0ceb7be0476
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/metal_window.rs
+@@ -0,0 +1,98 @@
++//! Native macOS `CAMetalLayer` window sink and presenter for [`MetalPlatform`].
++
++use std::sync::Arc;
++
++use reims_vgpu_graphics::region::Region;
++use reims_vgpu_metal::MetalPlatform;
++use reims_vgpu_metal::present::MetalLayerSwapchain;
++use reims_vgpu_vulkan::core::platform::Handle as _;
++use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
++use reims_vgpu_vulkan::core::raise::OnFault;
++use reims_vgpu_vulkan::rt_platform::window_times;
++use reims_vgpu_window::{
++    Drawn, DrawnCursor, DrawnOverlay, FrameSink, PixelRect, Presenter, VulkanTarget, WindowSystem,
++};
++
++use super::sink::ScanoutDraw;
++use super::{Presented, Shown};
++use crate::entry;
++use crate::entry::no_catch;
++
++/// Creates the native Metal window sink over `region`.
++pub(super) fn sink(
++    platform: Arc<MetalPlatform>,
++    region: &Arc<Region>,
++    shown: &Arc<Shown>,
++    presented: &Arc<Presented<MetalPlatform>>,
++) -> Option<Arc<dyn FrameSink>> {
++    let draw = ScanoutDraw::new(platform, region, shown, presented)?;
++    Some(Arc::new(MetalScanoutSink {
++        draw: Arc::new(draw),
++    }))
++}
++
++struct MetalScanoutSink {
++    draw: Arc<ScanoutDraw<MetalPlatform>>,
++}
++
++impl FrameSink for MetalScanoutSink {
++    fn presenter(&self, target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>> {
++        let layer = target.metal_layer()?;
++        // SAFETY: `target` hands over a live `CAMetalLayer *` owned by the AppKit/SDL view.
++        let swapchain =
++            unsafe { MetalLayerSwapchain::new(layer, self.draw.device.clone_ref()) }?;
++        log::info!(
++            target: "reims_vgpu::graphics",
++            "window presenting natively through Metal CAMetalLayer (no Vulkan swapchain)"
++        );
++        Some(Box::new(MetalPresenter {
++            draw: Arc::clone(&self.draw),
++            swapchain,
++        }))
++    }
++
++    fn presents_to(&self, _system: WindowSystem) -> Option<Result<(), String>> {
++        Some(Ok(()))
++    }
++}
++
++struct MetalPresenter {
++    draw: Arc<ScanoutDraw<MetalPlatform>>,
++    swapchain: MetalLayerSwapchain,
++}
++
++impl Presenter for MetalPresenter {
++    fn draw(
++        &mut self,
++        drawable: (u64, u64),
++        scale: f64,
++        region: PixelRect,
++        cursor: Option<&DrawnCursor>,
++        overlay: Option<&DrawnOverlay>,
++    ) -> Drawn {
++        entry::run(|_| {
++            self.draw.drawn(drawable, scale);
++            let Some(dr) = self.swapchain.acquire(drawable) else {
++                return Drawn::Retry;
++            };
++            let committed = self.draw.scoped(|| {
++                let (command_buffer, presents) =
++                    self.draw.encode(dr.texture(), region, cursor, overlay)?;
++                presents.after(&command_buffer);
++                if window_times::on() {
++                    let ran = Box::new(|info: CompletedInfo| {
++                        window_times::frame_ran(info.gpu_times_ns);
++                    });
++                    no_catch(command_buffer.add_completed_handler(OnFault::Die, ran));
++                }
++                dr.encode_present(&command_buffer);
++                no_catch(command_buffer.commit(OnFault::Die));
++                Some(())
++            });
++            match committed {
++                Some(()) => Drawn::Presented,
++                None => Drawn::Nothing,
++            }
++        })
++    }
++}
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 6d3a2681f750eaa62c4921b3f1f26f27e510e3eb..9e1d3424d192c0b427fd5de4ca021b783faef50f 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -54,9 +54,16 @@ pub use memory::{HostFile, MemoryFile, MemoryMap};
+ pub use platform::ApiPlatform;
+ pub use pool::{BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolConfig, PoolRemoveFn, RELEASE_DELAY};
+ pub use reims_vgpu_graphics::RawDoorbell;
++#[cfg(all(target_os = "macos", feature = "metal"))]
++pub use reims_vgpu_metal::MetalPlatform;
+ pub use reims_vgpu_vulkan::RtPlatform;
+ 
++/// The platform every handle is made on: native `MetalPlatform` on macOS when the `metal`
++/// feature is enabled, otherwise `RtPlatform` over metal2vulkan-runtime.
++#[cfg(all(target_os = "macos", feature = "metal"))]
++pub type DefaultPlatform = MetalPlatform;
+ /// The platform every handle is made on: `RtPlatform`, over metal2vulkan-runtime.
++#[cfg(not(all(target_os = "macos", feature = "metal")))]
+ pub type DefaultPlatform = RtPlatform;
+ /// On Android, gives the library the host's `ANativeWindow`, which the window of the next
+ /// device made with one draws into (`reims-vgpu-window`'s `native/android.rs`); the C API's
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index 24882afb7e0fe8d8ff4f2a014b3b0beeea550dd5..8ca2194ae89e702a63ab7ae2ef1e6ba6345555c8 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -388,6 +388,8 @@ impl HostQueue for DisplayThread {
+ 
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ mod dma_buf;
++#[cfg(all(target_os = "macos", feature = "metal"))]
++mod metal;
+ mod rt;
+ /// A dma-buf of host memory the library mapped from files, for a device to import.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+diff --git a/crates/reims-vgpu/src/platform/metal.rs b/crates/reims-vgpu/src/platform/metal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5fefcb5826ee808265a89607a4d4ecc1d8bacb3
+--- /dev/null
++++ b/crates/reims-vgpu/src/platform/metal.rs
+@@ -0,0 +1,80 @@
++//! `MetalPlatform` as an [`ApiPlatform`]: native macOS Apple Silicon Metal backend.
++
++use reims_vgpu_metal::MetalPlatform;
++use reims_vgpu_vulkan::core::num::ToU64 as _;
++use reims_vgpu_vulkan::core::platform::Platform;
++use reims_vgpu_vulkan::os::GuestRamFile;
++
++use super::*;
++
++impl ApiPlatform for MetalPlatform {
++    /// Metal natively creates textures over a surface cache's buffer via
++    /// `newTextureWithDescriptor:offset:bytesPerRow:`.
++    const SURFACE_SHAPES: bool = false;
++
++    const PLACED_SHAPE_IMAGES: bool = false;
++
++    const PINS_IN_BLOCKS: bool = false;
++
++    /// Stage surface cache copies through Shared staging buffers so no Mach VM remap views are
++    /// needed per surface.
++    const STAGED_SURFACE_COPIES: bool = true;
++
++    const SURFACE_VIEWS: bool = false;
++
++    fn process() -> Arc<MetalPlatform> {
++        crate::singleton::metal_platform()
++    }
++
++    fn guest_memory(&self, map: &MemoryMap) -> Box<dyn Any + Send + Sync> {
++        let held = reims_vgpu_vulkan::os::hold_guest_ram(
++            (map.ranges().iter())
++                .map(|range| (range.host_address.addr().to_u64(), range.physical_length)),
++        );
++        let ranges = map.ranges().iter().zip(map.files());
++        let files = ranges.filter_map(|(range, file)| {
++            let file = file.as_ref()?;
++            Some(GuestRamFile {
++                host: range.host_address.addr().to_u64(),
++                guest: range.physical_address,
++                length: range.physical_length,
++                file: Arc::clone(&file.file),
++                offset: file.offset,
++            })
++        });
++        Box::new((reims_vgpu_vulkan::os::lease_guest_memory(files), held))
++    }
++
++    fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
++        match registry_id {
++            None => self.system_default_device(),
++            Some(id) => self.open_device(id),
++        }
++    }
++
++    fn let_go_of_devices(&self, bound: std::time::Duration) -> Result<(), String> {
++        self.let_go_of_device(bound)
++    }
++
++    fn graphics_region(
++        &self,
++        len: usize,
++        tail: usize,
++    ) -> Option<reims_vgpu_graphics::region::Region> {
++        let memory = reims_vgpu_vulkan::os::RegionMemory::new(len.checked_add(tail)?.to_u64())?;
++        let base = memory.base();
++        // SAFETY: fresh zeroed shared mapping held alive by `memory` for the region's lifetime.
++        unsafe {
++            reims_vgpu_graphics::region::Region::over_with_tail(base, len, tail, Box::new(memory))
++        }
++    }
++
++    fn read_pixels(
++        &self,
++        texture: &<Self as Platform>::Texture,
++        dst: &mut [u8],
++        bytes_per_row: usize,
++    ) {
++        texture.read_pixels(dst, bytes_per_row);
++    }
++}
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index b7980cc36fe0d2d2c60d6cf87a273d6d525aec7b..970a82b123fa88fcb9d43b7d936dd341f013330e 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -123,7 +123,7 @@ impl ApiPlatform for RtPlatform {
+     /// private memory.
+     /// The scanouts' tail lies in the same memfd, past BAR 2's bytes: its pages, like those,
+     /// take memory only as they are first touched.
+-    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+     fn graphics_region(
+         &self,
+         len: usize,
+diff --git a/crates/reims-vgpu/src/singleton.rs b/crates/reims-vgpu/src/singleton.rs
+index 94f684d59072e3cdf830abf183796b47684cdde8..d56ac1430037f5ed54d505b1b96d485bb0b798bf 100644
+--- a/crates/reims-vgpu/src/singleton.rs
++++ b/crates/reims-vgpu/src/singleton.rs
+@@ -15,6 +15,8 @@ use reims_vgpu_vulkan::RtPlatform;
+ use reims_vgpu_vulkan::core::rt::is_our_thread;
+ 
+ static PLATFORM: OnceLock<Arc<RtPlatform>> = OnceLock::new();
++#[cfg(all(target_os = "macos", feature = "metal"))]
++static METAL_PLATFORM: OnceLock<Arc<reims_vgpu_metal::MetalPlatform>> = OnceLock::new();
+ static HOOK: Once = Once::new();
+ 
+ /// The process's platform (D17), made on first use: the panic hook first, the logger, then one
+@@ -36,6 +38,19 @@ pub fn platform() -> Arc<RtPlatform> {
+     platform
+ }
+ 
++/// The process's native Metal platform on macOS, made on first use.
++#[cfg(all(target_os = "macos", feature = "metal"))]
++pub fn metal_platform() -> Arc<reims_vgpu_metal::MetalPlatform> {
++    METAL_PLATFORM
++        .get_or_init(|| {
++            install_panic_hook();
++            reims_vgpu_vulkan::core::logging::init();
++            reims_vgpu_graphics::threads::on_start(reims_vgpu_vulkan::pacing::name_this_thread);
++            Arc::new(reims_vgpu_metal::MetalPlatform::new())
++        })
++        .clone()
++}
++
+ /// The line the hook writes before it aborts.
+ pub(crate) fn hook_message(info: &dyn std::fmt::Display) -> String {
+     format!("reims-vgpu: panic: {info}\n")
