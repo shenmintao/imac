@@ -150,6 +150,7 @@ struct VmRegion {
 uint64_t total_ram();
 bool read_self_mem(uint64_t addr, void* out, size_t n);
 size_t read_self_mem_partial(uint64_t addr, void* out, size_t n);
+bool write_self_mem(uint64_t dst, const void* src, size_t n);
 bool vm_remap_self(uint64_t src, uint64_t len, uint64_t dst, bool inherit_share);
 bool vm_query_region(uint64_t addr, uint64_t limit, VmRegion* out);
 bool process_is_zombie(pid_t pid);

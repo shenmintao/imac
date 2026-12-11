@@ -190,9 +190,15 @@ public final class SetupActivity extends Activity {
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
-        item(R.string.device_kernel, kernel ? getString(R.string.device_kernel_ok, shortRelease)
-                : getString(R.string.device_kernel_bad, shortRelease, "5." + Setup.kernelMinor(cpu.pauth)),
-                kernel ? GREEN : RED);
+        String kernelText;
+        if (kernel)
+            kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        else if (Boolean.TRUE.equals(cpu.pauth))
+            kernelText = getString(R.string.device_kernel_bad_pac);
+        else
+            kernelText = getString(R.string.device_kernel_bad, shortRelease,
+                    "5." + Setup.kernelMinor(cpu.pauth));
+        item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
         long mem = Setup.totalMemory(this);
         double gib = mem / (double) (1L << 30);
@@ -209,7 +215,7 @@ public final class SetupActivity extends Activity {
         String free = Setup.bytes(Setup.freeStorage(this));
         item(R.string.device_storage, Kernel.hasFirmware(this) ? getString(R.string.device_storage_installed, free)
                 : storage ? getString(R.string.device_storage_ok, free)
-                : storageLocal ? getString(R.string.device_storage_local, free, Setup.bytes(Setup.STORAGE_NEEDED))
+                : storageLocal ? getString(R.string.device_storage_local, free, Setup.bytes(Setup.storageNeeded(this)))
                 : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED_LOCAL)),
                 storage ? GREEN : storageLocal ? AMBER : RED);
 
@@ -411,7 +417,7 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
         } else if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
-                    Setup.bytes(Setup.STORAGE_NEEDED)), 15, RED);
+                    Setup.bytes(Setup.storageNeeded(this))), 15, RED);
             button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;

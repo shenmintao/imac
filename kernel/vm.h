@@ -11,17 +11,19 @@ namespace idroid::vm {
 inline constexpr uint64_t kPage = 0x4000;
 #ifdef __APPLE__
 // macOS ARM64 permanently locks [0x180000000..0x7000000000) for its own shared region and
-// guard area, while [0x8000000000..0x9000000000) (512..576 GiB) is wide open and fits cleanly
+// guard area, while [0x8000000000..0x9800000000) (512..608 GiB) is wide open and fits cleanly
 // within iOS 27.2.1's 55-bit arm64e ISA_MASK. Shift the guest range by +512 GiB while keeping
-// kCommpage/kCommpageRo at macOS XNU's native 0xFFFFFC000/0xFFFFF4000.
+// kCommpage/kCommpageRo at macOS XNU's native 0xFFFFFC000/0xFFFFF4000, and include the 32 GiB
+// above kNestingEnd for WebKit's contiguous Gigacage reservation.
 inline constexpr uint64_t kGuestSlide       = 0x8000000000ull;
 inline constexpr uint64_t kGuestLo          = 0x8100000000ull;
-inline constexpr uint64_t kGuestHi          = 0x9000000000ull;
+inline constexpr uint64_t kGuestHi          = 0x9800000000ull;
 inline constexpr uint64_t kSharedRegionBase = 0x8180000000ull;
 inline constexpr uint64_t kStackTop         = 0x8170000000ull;
 inline constexpr uint64_t kCommpage         = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo       = 0xFFFFF4000ull;
 inline constexpr uint64_t kNestingStart     = 0x8FC0000000ull;
+inline constexpr uint64_t kNestingEnd       = 0x9000000000ull;
 inline constexpr uint64_t kDefaultRangeEnd  = 0x8400000000ull;
 // iOS 27 xzone_malloc asserts every heap/pointer-range address < XZM_LIMIT_ADDRESS (0x8000000000,
 // 39-bit VA) and requires >= 14 GiB of combined vm.malloc_ranges space. Reserve all free gaps in
@@ -41,12 +43,15 @@ inline constexpr uint64_t kAllocHint        = 0x8310000000ull;
 #else
 inline constexpr uint64_t kGuestSlide       = 0ull;
 inline constexpr uint64_t kGuestLo          = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-inline constexpr uint64_t kGuestHi          = 0x1000000000ull;   // 64 GiB: includes the commpages
+// WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
+// reservation splits the address space below the commpages.
+inline constexpr uint64_t kGuestHi          = 0x1800000000ull;   // 96 GiB
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kStackTop         = 0x170000000ull;
 inline constexpr uint64_t kCommpage         = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo       = 0xFFFFF4000ull;
-inline constexpr uint64_t kNestingStart     = 0xFC0000000ull;    // nothing is allocated above
+inline constexpr uint64_t kNestingStart     = 0xFC0000000ull;
+inline constexpr uint64_t kNestingEnd       = 0x1000000000ull;
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag
 // (malloc's small/large/tiny/..., IOSurface, CoreGraphics, ...) go to the heap range;
 // everything else to the default range. vm.malloc_ranges reports the holes.

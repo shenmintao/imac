@@ -27,7 +27,7 @@ void log_frames(int tid, const ucontext_t* uc) {
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)os::uc_pc(uc),
                    (unsigned long long)r[30]);
   uint64_t fp = r[29];
-  for (int i = 0; i < 24 && fp && !(fp & 7) && vm::in_guest(fp); ++i) {
+  for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
     if (f[1] == 0) break;

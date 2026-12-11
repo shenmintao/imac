@@ -436,10 +436,11 @@ ThreadHost* thread_prepare() {
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
-  // with them cannot run the cache with its keys on, which needs Linux 5.13 to turn off.
+  // with them cannot run the cache with its keys on, which needs the key-control prctl
+  // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
   if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
     fatal("the processor has pointer authentication, and its keys cannot be turned off "
-          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later)");
+          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
 #endif
   return th;
 }
@@ -866,7 +867,7 @@ void install_signal_handlers() {
 
 void install_seccomp() {
 #ifndef __APPLE__
-  // Trap every syscall whose pc is in [4 GiB, 64 GiB): the guest's code.
+  // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 2),

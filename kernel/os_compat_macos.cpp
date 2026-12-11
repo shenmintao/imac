@@ -49,6 +49,13 @@ size_t read_self_mem_partial(uint64_t addr, void* out, size_t n) {
   return static_cast<size_t>(got);
 }
 
+bool write_self_mem(uint64_t dst, const void* src, size_t n) {
+  mach_vm_size_t got = 0;
+  return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(src), n,
+                                dst, &got) == KERN_SUCCESS &&
+         got == n;
+}
+
 bool vm_remap_self(uint64_t src, uint64_t len, uint64_t dst, bool inherit_share) {
   mach_vm_address_t target = dst;
   vm_prot_t cur = 0, maxp = 0;

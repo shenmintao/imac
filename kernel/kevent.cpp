@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #endif
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -153,6 +154,8 @@ struct Knote {
 #ifdef __APPLE__
   int64_t host_data;
   uint32_t host_fflags;
+#else
+  bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
 #endif
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -314,6 +317,10 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 pthread_t g_epoll_thread;
+#ifndef __APPLE__
+constexpr int kSockBits = 1024;
+uint64_t g_sock_connecting[kSockBits / 64];
+#endif
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
@@ -373,6 +380,52 @@ void port_ready(uint64_t cookie) {
   activate(i);
 }
 
+#ifndef __APPLE__
+void set_sock_connecting(int fd, bool v) {
+  if (fd < 0 || fd >= kSockBits) return;
+  uint64_t bit = 1ull << (fd & 63);
+  if (v) g_sock_connecting[fd >> 6] |= bit;
+  else g_sock_connecting[fd >> 6] &= ~bit;
+}
+
+bool is_sock_connecting(int fd) {
+  if (fd < 0) return false;
+  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  sockaddr_storage ss{};
+  socklen_t len = sizeof ss;
+  return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
+}
+
+uint32_t epoll_events(const Knote& k) {
+  if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
+  if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
+  if (k.kev.filter == EVFILT_SOCK) {
+    if (!k.sock_connected) return EPOLLOUT;
+    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+  }
+  return 0;
+}
+
+// epoll has one registration per fd. Network.framework watches the same socket
+// for incoming data and completion of a nonblocking connect at the same time.
+void update_epoll(int fd) {
+  if (g_epoll < 0) return;
+  epoll_event ev{};
+  ev.data.fd = fd;
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
+    ev.events |= epoll_events(k);
+  }
+  if (!ev.events) {
+    epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    return;
+  }
+  ev.events |= EPOLLONESHOT;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+}
+#endif
+
 void* epoll_main(void*) {
 #ifdef __APPLE__
   host_kq_impl::Ready evs[64];
@@ -398,12 +451,33 @@ void* epoll_main(void*) {
     if (n < 0) continue;
     KevHold h;
     for (int i = 0; i < n; ++i) {
-      int k = static_cast<int>(evs[i].data.u64);
-      if (k >= 0 && k < kMaxKnotes && g_knotes[k].used) {
-        g_knotes[k].in_epoll = false;  // EPOLLONESHOT: re-armed after delivery
-        if (evs[i].events & (EPOLLHUP | EPOLLRDHUP)) g_knotes[k].kev.flags |= EV_EOF;
-        activate(k);
+      int fd = evs[i].data.fd;
+      uint32_t events = evs[i].events;
+      for (int j = 0; j < g_knote_end; ++j) {
+        auto& k = g_knotes[j];
+        if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
+        uint32_t ready = epoll_events(k);
+        if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
+        k.in_epoll = false;
+        if (k.kev.filter == EVFILT_SOCK) {
+          if (!k.sock_connected) {
+            bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
+            k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
+            if (!failed) k.sock_connected = true;
+            if (!(k.kev.fflags & k.fired)) {
+              if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
+              continue;
+            }
+          } else {
+            k.fired = 0x1000;  // disconnected
+            if (!(k.kev.fflags & k.fired)) continue;
+          }
+        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
+          k.kev.flags |= EV_EOF;
+        }
+        activate(j);
       }
+      update_epoll(fd);
     }
   }
 #endif
@@ -612,17 +686,16 @@ bool is_host_fd_filter(int16_t filter) {
 
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
+#ifdef __APPLE__
   if (k.in_epoll) return;
   int fd = static_cast<int>(k.kev.ident);
-#ifdef __APPLE__
   host_kq_impl::arm(g_epoll, fd, k.kev.filter, k.kev.fflags, k.kev.data, i);
-#else
-  epoll_event ev{};
-  ev.events = (k.kev.filter == EVFILT_READ ? EPOLLIN | EPOLLRDHUP : EPOLLOUT) | EPOLLONESHOT;
-  ev.data.u64 = static_cast<uint64_t>(i);
-  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
-#endif
   k.in_epoll = true;
+#else
+  if (k.in_epoll || !epoll_events(k)) return;
+  k.in_epoll = true;
+  update_epoll(static_cast<int>(k.kev.ident));
+#endif
 }
 
 void timer_set(Knote& k) {
@@ -675,13 +748,17 @@ void drop(int i) {
     ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
     g_lock.lock();
   }
-  if (is_host_fd_filter(k.kev.filter) && g_epoll >= 0) {
 #ifdef __APPLE__
+  if (is_host_fd_filter(k.kev.filter) && g_epoll >= 0) {
+    k.in_epoll = false;
     host_kq_impl::del(g_epoll, static_cast<int>(k.kev.ident), k.kev.filter);
-#else
-    epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(k.kev.ident), nullptr);
-#endif
   }
+#else
+  if (k.in_epoll) {
+    k.in_epoll = false;
+    update_epoll(static_cast<int>(k.kev.ident));
+  }
+#endif
   detach_knote(i);
 }
 
@@ -759,6 +836,12 @@ int apply(int kq, const Kev& c) {
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         epoll_arm(i);
         break;
+#ifndef __APPLE__
+      case EVFILT_SOCK:
+        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
+        break;
+#endif
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
@@ -791,6 +874,15 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
+    if (c.filter == EVFILT_SOCK) {
+      k.kev.fflags = c.fflags;
+#ifdef __APPLE__
+      if (k.in_epoll) {
+        k.in_epoll = false;
+        epoll_arm(i);
+      }
+#endif
+    }
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -812,7 +904,13 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_DISABLE) k.enabled = false;
   if (c.flags & EV_ENABLE) {
     k.enabled = true;
+#ifdef __APPLE__
     if (is_host_fd_filter(k.kev.filter)) epoll_arm(i);
+#else
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+      epoll_arm(i);
+#endif
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
       temp_unlock();
@@ -848,6 +946,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.fired = 0;
       k.active = false;
       break;
+#ifndef __APPLE__
+    case EVFILT_SOCK:
+      out->fflags = k.fired;
+      k.active = false;
+      break;
+#endif
     case EVFILT_USER:
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
@@ -870,7 +974,13 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
 #else
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ) ioctl(fd, FIONREAD, &avail);
+      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
+        // A listening socket: the data is its queue's length in XNU, which Linux does not
+        // tell. One at least, or it would not be readable.
+        int listening = 0;
+        socklen_t len = sizeof listening;
+        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      }
       out->data = avail;
 #endif
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
@@ -979,7 +1089,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   } else if (k.kev.flags & (EV_DISPATCH | EV_ONESHOT)) {
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
+#ifdef __APPLE__
   } else if (is_host_fd_filter(k.kev.filter)) {
+#else
+  } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+             (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident)))) {
+#endif
     epoll_arm(i);
   }
   return true;
@@ -1370,10 +1485,66 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 namespace {
 }  // namespace
 
+void socket_connecting(int fd) {
+#ifdef __APPLE__
+  (void)fd;
+#else
+  KevHold h;
+  set_sock_connecting(fd, true);
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
+  }
+#endif
+}
+
+void fd_closed(int fd) {
+  if (fd < 0) return;
+  KevHold h;
+  int kq = kq_from_fd(fd);
+  if (kq >= 0) {
+    while (g_kqs[kq].knote_head) drop(g_kqs[kq].knote_head - 1);
+#ifdef __APPLE__
+    if (g_kqs[kq].wake_fd >= 0) {
+      close(g_kqs[kq].wake_fd);
+      g_kqs[kq].wake_fd = -1;
+    }
+#endif
+    g_kqs[kq].used = false;
+    g_kqs[kq].fd = -1;
+  }
+#ifndef __APPLE__
+  set_sock_connecting(fd, false);
+#endif
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
+    if (!is_host_fd_filter(k.kev.filter) && k.kev.filter != EVFILT_SOCK) continue;
+    if (k.busy) {
+      k.enabled = false;
+      k.active = false;
+      k.dying = true;
+      if (k.in_epoll) {
+        k.in_epoll = false;
+#ifdef __APPLE__
+        if (g_epoll >= 0) host_kq_impl::del(g_epoll, fd, k.kev.filter);
+#else
+        update_epoll(fd);
+#endif
+      }
+    } else {
+      drop(i);
+    }
+  }
+}
+
 void reset_after_fork() {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
+#ifndef __APPLE__
+  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+#endif
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1444,22 +1615,6 @@ trap::Sys kqueue_create() {
     return trap::Sys::ok(static_cast<uint64_t>(fd));
   }
   return trap::Sys::fail(d::ENOMEM_);
-}
-
-void on_close(int fd) {
-  if (fd < 0 || !g_threads_started) return;
-  KevHold h;
-  int kq = kq_from_fd(fd);
-  if (kq < 0) return;
-  while (g_kqs[kq].knote_head) drop(g_kqs[kq].knote_head - 1);
-#ifdef __APPLE__
-  if (g_kqs[kq].wake_fd >= 0) {
-    close(g_kqs[kq].wake_fd);
-    g_kqs[kq].wake_fd = -1;
-  }
-#endif
-  g_kqs[kq].used = false;
-  g_kqs[kq].fd = -1;
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)

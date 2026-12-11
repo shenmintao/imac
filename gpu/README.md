@@ -29,7 +29,7 @@ same thing as adb's shell user, for development.
 | Path | What |
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
-| `gpu/host/` | `gpu-host` |
+| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -45,7 +45,8 @@ Work on them there; `scripts/gpu-sources.sh save` writes the changes back to
 
 ## Requirements
 
-Besides what the top-level README lists:
+Besides the device and build requirements ([README.md](../README.md),
+[docs/building.md](../docs/building.md)):
 
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
   features as it starts). Tested on one phone: Adreno 840 (Qualcomm's driver, Vulkan
@@ -68,6 +69,18 @@ the app, puts the bundle into the root, and boots iOS with the options
 `scripts/boot-gpu.sh` gives it (`app/src/.../Gpu.java`). No adb, no other user, nothing
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
+
+Where the device's own driver is below the floor and the package carries Turnip
+(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
+hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
+is started again with `--driver` on the package's library directory, and Turnip draws:
+the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+`files/gpu-driver` keeps which driver the last host took a device with, tried first at
+the next boot while the package and the system are the same (an update of either tries the
+device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
+with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
@@ -198,8 +211,9 @@ one per line, which replaces the host's `-v` for that boot.
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
-- `adb shell kill -30 PID`: a guest process's threads, into `boot.log` (the top-level
-  README); the app's, as the app's user, into `files/ikernel.log`.
+- `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
+  ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
+  `files/ikernel.log`.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).
 - `ikernel --log frames`: besides the swaps, the calls made to the host a second, with
@@ -237,6 +251,12 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
+On devices without rasterization ordering, eligible single-sample triangle-list
+draws that use `[[color(n)]]` restart the render pass once before the first
+triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+The workaround skips draws with visibility results and
+non-indexed draws whose vertex shader reads draw bases.
+
 ## What does not work yet
 
 - In the app: tried on one phone, with a Data volume that had booted before. The first
@@ -273,3 +293,8 @@ reims-vgpu and metal2vulkan are their authors', each under the GNU GPL version 2
 or the GNU LGPL version 3 or later, at the user's choice. The patches here are changes to
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
+
+Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
+under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
+them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+(`build/gpu/driver/LICENSES.txt`).
