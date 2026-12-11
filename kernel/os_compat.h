@@ -417,14 +417,14 @@ inline void set_cloexec(int) {}
 inline void set_nonblock(int) {}
 inline void set_nosigpipe(int) {}
 
-inline uint64_t* uc_regs(ucontext_t* uc) { return uc->uc_mcontext.regs; }
-inline const uint64_t* uc_regs(const ucontext_t* uc) { return uc->uc_mcontext.regs; }
-inline uint64_t& uc_sp(ucontext_t* uc) { return uc->uc_mcontext.sp; }
-inline uint64_t uc_sp(const ucontext_t* uc) { return uc->uc_mcontext.sp; }
-inline uint64_t& uc_pc(ucontext_t* uc) { return uc->uc_mcontext.pc; }
-inline uint64_t uc_pc(const ucontext_t* uc) { return uc->uc_mcontext.pc; }
-inline uint64_t& uc_pstate(ucontext_t* uc) { return uc->uc_mcontext.pstate; }
-inline uint64_t uc_pstate(const ucontext_t* uc) { return uc->uc_mcontext.pstate; }
+inline uint64_t* uc_regs(ucontext_t* uc) { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
+inline const uint64_t* uc_regs(const ucontext_t* uc) { return reinterpret_cast<const uint64_t*>(uc->uc_mcontext.regs); }
+inline auto& uc_sp(ucontext_t* uc) { return uc->uc_mcontext.sp; }
+inline uint64_t uc_sp(const ucontext_t* uc) { return static_cast<uint64_t>(uc->uc_mcontext.sp); }
+inline auto& uc_pc(ucontext_t* uc) { return uc->uc_mcontext.pc; }
+inline uint64_t uc_pc(const ucontext_t* uc) { return static_cast<uint64_t>(uc->uc_mcontext.pc); }
+inline auto& uc_pstate(ucontext_t* uc) { return uc->uc_mcontext.pstate; }
+inline uint64_t uc_pstate(const ucontext_t* uc) { return static_cast<uint64_t>(uc->uc_mcontext.pstate); }
 
 #endif
 

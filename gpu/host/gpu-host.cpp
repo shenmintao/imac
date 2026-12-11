@@ -419,12 +419,19 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
+#ifdef __APPLE__
     // The features from bit 3 this driver carries out (RgfxFeatures.hpp): shared events, and
     // 16 KiB guest pages (unlocking SURFACE_PAGES/SURFACE_CACHE on 16 KiB Apple Silicon hosts).
     const uint64_t want_features =
         features_ & (RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_PAGES_16K);
     write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(want_features));
     write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>(want_features >> 32));
+#else
+    // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
+    write_reg(RGFX_REG_DRIVER_FEATURES_LO,
+              static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
+#endif
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);

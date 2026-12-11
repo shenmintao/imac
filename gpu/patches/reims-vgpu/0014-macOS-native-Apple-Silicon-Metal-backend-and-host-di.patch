@@ -6,6 +6,7 @@ Subject: [PATCH] macOS: native Apple Silicon Metal backend and host
 
 ---
  Cargo.lock                                    | 15 +++
+ Cargo.toml                                    |  3 +
  crates/reims-vgpu-c/Cargo.toml                |  1 +
  crates/reims-vgpu-c/src/lib.rs                |  7 ++
  crates/reims-vgpu-vulkan/src/os.rs            |  4 +-
@@ -22,7 +23,7 @@ Subject: [PATCH] macOS: native Apple Silicon Metal backend and host
  crates/reims-vgpu/src/platform/metal.rs       | 80 +++++++++++++++
  crates/reims-vgpu/src/platform/rt.rs          |  2 +-
  crates/reims-vgpu/src/singleton.rs            | 15 +++
- 17 files changed, 348 insertions(+), 5 deletions(-)
+ 18 files changed, 351 insertions(+), 5 deletions(-)
  create mode 100644 crates/reims-vgpu/src/graphics/metal_window.rs
  create mode 100644 crates/reims-vgpu/src/platform/metal.rs
 
@@ -59,6 +60,17 @@ index bbbf065bed535e7bc6971d11cebe91bab5074f6e..56a864ca529d52637c8e3744037084af
  [[package]]
  name = "reims-vgpu-video"
  version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7d4ee046c92798f98fb918a66342a42333901bec..96533899efbf6d8d2fc2c08fd9abe033b606060c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -143,3 +143,6 @@ debug-assertions = false
+ metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan" }
+ metal2vulkan-air = { path = "../metal2vulkan/crates/metal2vulkan-air" }
+ metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
++
++[patch.crates-io]
++reims-vgpu-vulkan = { path = "crates/reims-vgpu-vulkan" }
 diff --git a/crates/reims-vgpu-c/Cargo.toml b/crates/reims-vgpu-c/Cargo.toml
 index e5725f9fa89db1de0f1b416199893d847192ad9c..58572fcb9e0dbc7cb5d003fb6981ce162333736b 100644
 --- a/crates/reims-vgpu-c/Cargo.toml

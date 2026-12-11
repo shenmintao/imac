@@ -7,7 +7,7 @@ publish = false
 license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 
 [dependencies]
-reims-vgpu-vulkan = { path = "../../work/src/reims-vgpu/crates/reims-vgpu-vulkan" }
+reims-vgpu-vulkan = "0.1.0"
 objc2 = { version = "0.6.4", features = ["exception"] }
 objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"

@@ -621,7 +621,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 // here because the host CPU has none of them.
 bool emulate_sysreg(ucontext_t* uc) {
   uint64_t* regs = os::uc_regs(uc);
-  uint64_t& pc = os::uc_pc(uc);
+  auto& pc = os::uc_pc(uc);
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(pc), 4);
   if ((insn & 0xFFD00000) != 0xD5100000) return false;  // MSR/MRS (op0=2/3)
