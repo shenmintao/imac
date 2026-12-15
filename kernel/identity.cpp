@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #include <cstring>
 
@@ -16,6 +17,7 @@ namespace {
 
 Identity g_id;
 bool g_loaded = false;
+unsigned g_scale = 3;
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
@@ -63,6 +65,33 @@ const Identity& get() {
   return g_id;
 }
 
+unsigned display_scale() { return g_scale; }
+
+bool configure_display(const char* spec) {
+  if (!phone()) return false;
+  // PhoneDisplay rounds to even points from the stock aspect through 21:9.
+  unsigned w, h, scale;
+  if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
+  for (unsigned points : {320u, 346u, 390u, 406u, 460u, 520u}) {
+    if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
+        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
+      char mode[32];
+      snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
+      if (strcmp(spec, mode)) continue;
+      g_id.panel_width = w;
+      g_id.panel_height = h;
+      g_id.panel_ppi = (460 * w + 585) / 1170;
+      g_scale = scale;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
+bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
+bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
+
+bool ios() { return phone() || strncmp(get().machine, "iPad", 4) == 0; }
 
 }  // namespace idroid::identity

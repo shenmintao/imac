@@ -11,7 +11,7 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName };
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -22,6 +22,7 @@ struct Request {
   // Filled by parse(): inline data after the descriptors and the NDR record, and the
   // port names carried by port descriptors (in order).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
+  int32_t kobj_pid = -1;   // stable guest pid captured under IPC lock for kTask/kTaskName
   const uint8_t* data = nullptr;
   uint32_t data_size = 0;
   uint32_t nports = 0;
@@ -59,5 +60,9 @@ struct ReplySpec {
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
+
+// Remaining per-process Jetsam budget in bytes (shared by TASK_VM_INFO.limit_bytes_remaining
+// and BSD syscall 534 memorystatus_available_memory / os_proc_available_memory).
+uint64_t self_limit_bytes_remaining();
 
 }  // namespace idroid::mig

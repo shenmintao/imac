@@ -22,9 +22,9 @@
 #define TH_MAGIC      0
 #define TH_TSD        16
 #define TH_HOST_TPIDR 48
-#define TH_FAST_Q     80
-#define TH_FAST_UC    592
-#define TH_FAST_MC    656
+#define TH_FAST_Q     96
+#define TH_FAST_UC    608
+#define TH_FAST_MC    672
 // Offsets inside __darwin_mcontext64 (relative to TH_FAST_MC):
 // __ss starts at +16; __x[0..28] at +16..+247, __fp at +248, __lr at +256,
 // __sp at +264, __pc at +272, __cpsr at +280.
@@ -271,21 +271,29 @@ _idroid_signal_entry:
     ldp  x29, x30, [sp], #64
     ret
 
+// int idroid_guest_store32(void* addr, uint32_t value)
+// Fault-contained 32-bit store at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
+    .globl _idroid_guest_word_fault_lo
+    .globl _idroid_guest_word_fault_hi
+    .globl _idroid_guest_word_recover
+    .globl _idroid_guest_store32
+_idroid_guest_word_fault_lo:
+_idroid_guest_store32:
+    str  w1, [x0]
+    mov  w0, #0
+    ret
+
 // int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
 // Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
     .globl _idroid_guest_cas32
-    .globl _idroid_guest_cas32_fault_lo
-    .globl _idroid_guest_cas32_fault_hi
-    .globl _idroid_guest_cas32_recover
 _idroid_guest_cas32:
     ldr  w3, [x1]
-_idroid_guest_cas32_fault_lo:
 1:  ldaxr w4, [x0]
     cmp  w4, w3
     b.ne 2f
     stlxr w5, w2, [x0]
-_idroid_guest_cas32_fault_hi:
+_idroid_guest_word_fault_hi:
     cbnz w5, 1b
     mov  w0, #1
     ret
@@ -293,7 +301,7 @@ _idroid_guest_cas32_fault_hi:
     str  w4, [x1]
     mov  w0, #0
     ret
-_idroid_guest_cas32_recover:
+_idroid_guest_word_recover:
     clrex
     mov  w0, #-1
     ret

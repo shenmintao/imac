@@ -18,18 +18,28 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
+#include "kevent.h"
+#include "loader.h"
 #include "log.h"
+#include "mig.h"
 #include "os_compat.h"
 #include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "torch.h"
 #include "trap.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -53,6 +63,72 @@ struct PersonaTable {
 PersonaTable* g_personas;
 using proc::kSystemPersona;
 
+// Audit sessions (Security.framework SessionCreate/SessionGetInfo, libbsm audit_get/set_sflags,
+// logind, securityd). Shared across processes so A_GETSINFO_ADDR / A_GETSFLAGS / A_SETSFLAGS
+// and audit_session_join observe the same session table.
+struct AuditSession {
+  bool used;
+  int32_t asid;
+  int32_t auid;
+  uint32_t mask_s, mask_f;
+  uint8_t termid[24];
+  uint64_t flags;
+};
+struct AuditTable {
+  shm::Lock lock;
+  int32_t next_asid;
+  AuditSession sessions[128];
+};
+AuditTable* g_audit;
+
+AuditTable* audit_table() {
+  if (!g_audit) {
+    g_audit = static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
+    shm::Hold h(g_audit->lock);
+    if (g_audit->next_asid == 0) {
+      g_audit->next_asid = 100001;
+      auto& s = g_audit->sessions[0];
+      s.used = true;
+      s.asid = 100000;
+      s.auid = -1;
+      s.flags = 0x1;  // AU_SESSION_FLAG_IS_INITIAL
+    }
+  }
+  return g_audit;
+}
+
+AuditSession* audit_find_locked(AuditTable* t, int32_t asid) {
+  for (auto& s : t->sessions)
+    if (s.used && s.asid == asid) return &s;
+  return nullptr;
+}
+
+AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
+  if (auto* s = audit_find_locked(t, asid)) return s;
+  for (auto& s : t->sessions) {
+    if (!s.used) {
+      memset(&s, 0, sizeof s);
+      s.used = true;
+      s.asid = asid;
+      s.auid = -1;
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+void audit_write_addr(const AuditSession& s, uint8_t* dst, size_t len) {
+  memset(dst, 0, len);
+  if (len >= 4) memcpy(dst + 0, &s.auid, 4);
+  if (len >= 12) {
+    memcpy(dst + 4, &s.mask_s, 4);
+    memcpy(dst + 8, &s.mask_f, 4);
+  }
+  if (len >= 36) memcpy(dst + 12, s.termid, 24);
+  if (len >= 40) memcpy(dst + 36, &s.asid, 4);
+  if (len >= 48) memcpy(dst + 40, &s.flags, 8);
+}
+
 void persona_fill(uint8_t* info, uint32_t id, int32_t type, uint32_t uid, const char* name) {
   memset(info, 0, 348);
   uint32_t v = 2;  // PERSONA_INFO_V2
@@ -72,14 +148,17 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.
-      if (!identity::phone()) {
+      if (identity::watch()) {
         persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
         g_personas->n = 3;
       }
@@ -88,154 +167,39 @@ PersonaTable* personas() {
   return g_personas;
 }
 
-// Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
-struct Fileport { int32_t host_pid; int32_t fd; };
-struct FileportTable {
-  shm::Lock lock;
-  uint32_t n;
-  Fileport f[4096];
-};
-FileportTable* fileports() {
-  static FileportTable* t;
-  if (!t) t = static_cast<FileportTable*>(proc::shared_slot("fileports", sizeof(FileportTable)));
-  return t;
-}
-
-#ifdef __APPLE__
-// Per-process SCM_RIGHTS FD broker so fileport_makefd can duplicate any fd from another
-// ikernel process without Linux pidfd_getfd.
-int g_fp_broker_pid = 0;
-
-void fp_broker_path(int pid, char* out, size_t cap) {
-  snprintf(out, cap, "%s/fp-%d.sock", path::shm_dir(), pid);
-}
-
-void* fp_broker_main(void* arg) {
-  int ls = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  for (;;) {
-    int c = accept(ls, nullptr, nullptr);
-    if (c < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    os::set_cloexec(c);
-    os::set_nosigpipe(c);
-    int req_fd = -1;
-    if (read(c, &req_fd, sizeof(req_fd)) == sizeof(req_fd) && req_fd >= 0) {
-      uint8_t ok = 1;
-      iovec iov = {&ok, 1};
-      os::send_packet(c, &iov, 1, req_fd);
-    }
-    close(c);
-  }
-  close(ls);
-  return nullptr;
-}
-
-void ensure_fp_broker() {
-  int pid = getpid();
-  if (g_fp_broker_pid == pid) return;
-  g_fp_broker_pid = pid;
-  mkdir(path::shm_dir(), 0777);
-  char sp[path::kMax + 64];
-  fp_broker_path(pid, sp, sizeof sp);
-  unlink(sp);
-  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (ls < 0) return;
-  os::set_cloexec(ls);
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sp);
-  if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(ls, 16) != 0) {
-    close(ls);
-    return;
-  }
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, fp_broker_main, reinterpret_cast<void*>(static_cast<intptr_t>(ls)));
-  pthread_attr_destroy(&attr);
-}
-
-int fetch_remote_fd(int host_pid, int remote_fd) {
-  char sp[path::kMax + 64];
-  fp_broker_path(host_pid, sp, sizeof sp);
-  int c = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (c < 0) return -1;
-  os::set_cloexec(c);
-  os::set_nosigpipe(c);
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sp);
-  if (connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-    close(c);
-    return -1;
-  }
-  int got_fd = -1;
-  if (write(c, &remote_fd, sizeof(remote_fd)) == sizeof(remote_fd)) {
-    uint8_t ok = 0;
-    os::recv_packet(c, &ok, 1, &got_fd);
-  }
-  close(c);
-  return got_fd;
-}
-#endif
-
+// A descriptor carried by a Mach send right (xpc_fd_create).
 Sys fileport_makeport(int fd, uint64_t name_out) {
-  FileportTable* t = fileports();
-  if (!t) return Sys::fail(d::ENOMEM_);
-#ifdef __APPLE__
-  ensure_fp_broker();
-#endif
-  int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
-  if (keep < 0) return Sys::fail(d::err(errno));
-  uint32_t idx;
-  {
-    shm::Hold h(t->lock);
-    idx = t->n++ % 4096;
-    t->f[idx] = {static_cast<int32_t>(getpid()), keep};
+  if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
+  if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  // XNU rejects kqueues, including duplicates, before creating a fileport.
+  if (kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
+  uint64_t key = fileport::keep(fd);
+  if (!key) {
+    int error = errno;
+    // A child inherits the warning state, but has its own descriptor table.
+    static std::atomic<pid_t> warned{0};
+    pid_t pid = getpid();
+    if (error != EBADF && warned.exchange(pid) != pid)
+      logf("ikernel: %s: no fileport for fd %d: %s", g_exe_path, fd, strerror(error));
+    return Sys::fail(d::err(error));
   }
-  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, idx);
-  memcpy(gp<uint8_t>(name_out), &name, 4);
+  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
+  if (!name || idroid_guest_store32(gp<void>(name_out), name) < 0) {
+    if (name) ipc::port_deallocate(name);
+    else fileport::port_gone(key);
+    return Sys::fail(name ? d::EFAULT_ : d::ENOMEM_);
+  }
   return Sys::ok(0);
 }
 
 Sys fileport_makefd(uint32_t name) {
-  uint64_t idx = 0;
-  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  FileportTable* t = fileports();
-  Fileport fp;
-  {
-    shm::Hold h(t->lock);
-    fp = t->f[idx % 4096];
-  }
-  int fd = -1;
-  if (fp.host_pid == getpid()) {
-    fd = fcntl(fp.fd, F_DUPFD, 0);
-  } else {
-#ifdef __APPLE__
-    fd = fetch_remote_fd(fp.host_pid, fp.fd);
-    if (fd >= 0) fcntl(fd, F_SETFD, 0);
-#else
-    int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
-    if (pfd >= 0) {
-      fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
-      close(pfd);
-    }
-    if (fd < 0) {
-      char p[64];
-      snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
-      fd = open(p, O_RDWR);
-      if (fd < 0) fd = open(p, O_RDONLY);
-    }
-#endif
-  }
+  uint64_t key;
+  if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
+  int fd = fileport::copy(key);
   if (fd < 0) {
-    ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));
-    return Sys::fail(d::err(errno));
+    int error = errno;
+    ILOG(kMissing, "fileport_makefd: %s", strerror(error));
+    return Sys::fail(d::err(error));
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -315,8 +279,50 @@ Sys persona_call(const uint64_t* a) {
 
 }  // namespace
 
+int32_t audit_auid_of(int32_t asid) {
+  auto* t = audit_table();
+  shm::Hold h(t->lock);
+  auto* s = audit_find_locked(t, asid ? asid : 100000);
+  return s ? s->auid : -1;
+}
+
+// launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
+// restart by it when ikernel.reboot is missing.
+constexpr int kRebootHaltStatus = 'H', kRebootRestartStatus = 'R';
+
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
+    case B_reboot: {
+      // reboot(howto, message): launchd ends a shut down or a restart with it, once its jobs
+      // have ended (tiann/iDroid#264: Power Off stayed on the spinner, the call answered
+      // ENOSYS). Here the system ends: launchd's process exits, and a file beside the root
+      // tells the app whether to boot again (RB_HALT, 0x8, clear) or not. The app ends what
+      // is left of the system's processes. Only launchd may; others get EPERM, as a process
+      // without the privilege would on XNU.
+      const uint32_t howto = static_cast<uint32_t>(a[0]);
+      const bool halt = howto & 0x8;
+      const int32_t pid = proc::self_pid();
+      logf("ikernel: reboot(%#x) from pid %d: %s", howto, pid, pid != 1 ? "refused" : halt ? "shut down" : "restart");
+      if (pid != 1) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      // Said twice: in the file, and in launchd's exit status ('H' or 'R'), which the app
+      // reads when the file could not be written whole.
+      char marker[path::kMax + 32];
+      snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
+      const char* word = halt ? "halt\n" : "restart\n";
+      FILE* f = fopen(marker, "w");
+      bool written = f && fputs(word, f) >= 0;
+      if (f && fclose(f) != 0) written = false;
+      if (!written) {
+        logf("ikernel: %s: %s", marker, strerror(errno));
+        unlink(marker);  // a partial file is no answer; the status still is
+      }
+      const int status = halt ? kRebootHaltStatus : kRebootRestartStatus;
+      proc::on_exit(status << 8);
+      _exit(status);
+    }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
@@ -333,8 +339,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
     }
     case B_memorystatus_get_level:
-      if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
+      if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
+      return true;
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(mig::self_limit_bytes_remaining());
       return true;
     case B_proc_rlimit_control:
     case B_process_policy:
@@ -352,11 +361,113 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_coalition_ledger:
     case B_objc_bp_assist_cfg_np:
     case B_pid_shutdown_sockets:
-    case B_auditon:
-    case B_setaudit_addr:
-    case B_audit_session_join:
       *out = Sys::ok(0);
       return true;
+    case B_auditon: {
+      // (cmd, data, length)
+      const int32_t cmd = static_cast<int32_t>(a[0]);
+      const uint32_t len = static_cast<uint32_t>(a[2]);
+      if (cmd == 32 /*A_GETSINFO_ADDR*/) {
+        if (!a[1] || len < 48) { *out = Sys::fail(d::EINVAL_); return true; }
+        int32_t req = 0;
+        memcpy(&req, gp<uint8_t>(a[1]) + 36, 4);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, req ? req : proc::asid());
+        if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
+        audit_write_addr(*s, gp<uint8_t>(a[1]), len);
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 39 /*A_GETSFLAGS*/) {
+        if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, proc::asid());
+        uint64_t fl = s ? s->flags : 0;
+        memcpy(gp<uint8_t>(a[1]), &fl, 8);
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 40 /*A_SETSFLAGS*/) {
+        if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
+        uint64_t fl = 0;
+        memcpy(&fl, gp<uint8_t>(a[1]), 8);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_alloc_locked(t, proc::asid());
+        if (s) s->flags = fl;
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 28 /*A_GETPINFO_ADDR*/) {
+        if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
+        int32_t pid = 0;
+        memcpy(&pid, gp<uint8_t>(a[1]), 4);
+        int32_t id = proc::asid_of_pid(pid);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, id);
+        if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
+        audit_write_addr(*s, gp<uint8_t>(a[1]) + 4, len - 4);
+        *out = Sys::ok(0);
+        return true;
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setaudit_addr: {
+      uint8_t addr[48];  // auditinfo_addr_t
+      if (!a[0] || a[1] < sizeof addr) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!copy_in(addr, a[0], sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t asid;
+      memcpy(&asid, addr + 36, 4);
+      const bool assign = asid == -1 /*AU_ASSIGN_ASID*/ || asid == 0 /*AU_DEFAUDITSID*/;
+      auto* t = audit_table();
+      {
+        shm::Hold h(t->lock);
+        if (assign) {
+          do { asid = t->next_asid++; } while (audit_find_locked(t, asid));
+        }
+        auto* s = audit_alloc_locked(t, asid);
+        if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+        memcpy(&s->auid, addr + 0, 4);
+        memcpy(&s->mask_s, addr + 4, 4);
+        memcpy(&s->mask_f, addr + 8, 4);
+        memcpy(s->termid, addr + 12, 24);
+        memcpy(&s->flags, addr + 40, 8);
+      }
+      proc::set_asid(asid);
+      // XNU returns the allocated session to the caller after adopting it. launchd
+      // uses this ASID to pass the new session to the processes it spawns.
+      if (assign) {
+        memcpy(addr + 36, &asid, 4);
+        if (!copy_out(a[0], addr, sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
+      *out = Sys::ok();
+      return true;
+    }
+    case B_identitysvc:
+      // KAUTH_EXTLOOKUP_REGISTER (0) / RESULT (1): succeed; WORKER (2): block idle
+      // waiting for kernel identity requests (none are generated here).
+      if (a[0] == 2) {
+        uint32_t never = 0;
+        os::futex(&never, FUTEX_WAIT_PRIVATE, 0, nullptr);
+        *out = Sys::fail(d::EINTR_);
+      } else {
+        *out = Sys::ok(0);
+      }
+      return true;
+    case B_audit_session_join: {
+      uint64_t asid = 0;
+      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &asid) == mig::Kobj::kAuditSession && asid) {
+        proc::set_asid(static_cast<int32_t>(asid));
+        *out = Sys::ok(asid);
+      } else {
+        *out = Sys::ok(static_cast<uint64_t>(proc::asid()));
+      }
+      return true;
+    }
     case B_work_interval_ctl: {
       // (operation, id, arg, len). Work intervals tell the scheduler about deadlines;
       // nothing is scheduled by them here. They exist as objects: a joinable one is a
@@ -440,13 +551,63 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = fileport_makefd(static_cast<uint32_t>(a[0]));
       return true;
     case B_csrctl:
-      *out = Sys::fail(d::EPERM_);    // all protections on
+      // Real XNU with SIP enabled: GET_ACTIVE_CONFIG (1) reports config=0 (all protections
+      // active); CHECK (0) and all other ops return EPERM.
+      if (a[0] == 1 /*CSR_SYSCALL_GET_ACTIVE_CONFIG*/ && a[1] && a[2] >= 4) {
+        uint32_t cfg = 0;
+        memcpy(gp<uint8_t>(a[1]), &cfg, 4);
+        *out = Sys::ok(0);
+      } else {
+        *out = Sys::fail(d::EPERM_);  // all protections on
+      }
       return true;
     case B_audit_session_self:
-      *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
+      *out = Sys::ok(ipc::kobject_port(mig::Kobj::kAuditSession, static_cast<uint64_t>(proc::asid())));
       return true;
+    case B_audit_session_port: {
+      if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t req = static_cast<int32_t>(a[0]);
+      uint64_t asid = (req > 0) ? static_cast<uint64_t>(req) : static_cast<uint64_t>(proc::asid());
+      uint32_t port = ipc::kobject_port(mig::Kobj::kAuditSession, asid);
+      memcpy(gp<uint8_t>(a[1]), &port, 4);
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_getauid: {
+      int32_t auid = audit_auid_of(proc::asid());
+      if (!a[0] || !copy_out(a[0], &auid, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setauid: {
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      int32_t auid = -1;
+      if (!a[0] || !copy_in(&auid, a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* t = audit_table();
+      shm::Hold h(t->lock);
+      auto* s = audit_alloc_locked(t, proc::asid());
+      if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+      s->auid = auid;
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
-      if (a[0] && a[1]) memset(gp<uint8_t>(a[0]), 0, a[1]);
+      if (a[0] && a[1]) {
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, proc::asid());
+        if (s) {
+          audit_write_addr(*s, gp<uint8_t>(a[0]), a[1]);
+        } else {
+          memset(gp<uint8_t>(a[0]), 0, a[1]);
+          int32_t def = -1;
+          if (a[1] >= 4) memcpy(gp<uint8_t>(a[0]), &def, 4);
+          if (a[1] >= 40) {
+            int32_t id = proc::asid();
+            memcpy(gp<uint8_t>(a[0]) + 36, &id, 4);
+          }
+        }
+      }
       *out = Sys::ok();
       return true;
     case B_kas_info:
@@ -457,9 +618,20 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // Calling thread's CPU time in Mach timebase ticks. Darwin's
+      // clock_gettime(CLOCK_THREAD_CPUTIME_ID) treats 0 as an error (-1), which
+      // trips WTF::CPUTime::forCurrentThread()'s RELEASE_ASSERT in WebKit.
+      struct timespec ts {};
+      uint64_t ticks = 0;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                    commpage::kTimebaseNumer;
+      }
+      *out = Sys::ok(ticks ? ticks : 1);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();
@@ -488,7 +660,31 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();
       return true;
-    case B_task_read_for_pid:
+    case B_task_read_for_pid: {
+      // sysmond needs task_info, not a task control port.
+      auto fail = [&](int err) {
+        uint32_t zero = 0;
+        copy_out(a[2], &zero, sizeof zero);
+        *out = Sys::fail(err);
+        return true;
+      };
+      int32_t pid = static_cast<int32_t>(a[1]);
+      if (pid == 0) return fail(d::EPERM_);
+      if (static_cast<uint32_t>(a[0]) != ipc::kTaskName) return fail(d::EINVAL_);
+      int task = pid > 0 ? proc::task_of_pid(pid) : -1;
+      if (task < 0) return fail(d::ESRCH_);
+      if (proc::cred().euid != 0 && pid != proc::self_pid()) return fail(d::EPERM_);
+      uint64_t handle = (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 32) |
+                        static_cast<uint32_t>(task);
+      uint32_t name = ipc::kobject_port(mig::Kobj::kTaskInfo, handle);
+      if (!copy_out(a[2], &name, sizeof name)) {
+        ipc::port_deallocate(name);
+        *out = Sys::fail(d::EFAULT_);
+      } else {
+        *out = Sys::ok();
+      }
+      return true;
+    }
     case B_task_inspect_for_pid:
       *out = Sys::fail(d::EPERM_);
       return true;

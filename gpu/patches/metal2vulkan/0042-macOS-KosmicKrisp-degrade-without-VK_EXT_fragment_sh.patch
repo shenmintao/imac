@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shenmintao <shenmintao@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:08:15 +0800
+Subject: [PATCH] macOS: KosmicKrisp degrade without
+ VK_EXT_fragment_shader_interlock
+
+Upstream-Status: Inappropriate [iDroid macOS KosmicKrisp fallback]
+Signed-off-by: shenmintao <shenmintao@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/lower/fragment/mod.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index b484d22cbdda1d6dcb843b9af9d9f15ffaed9ef3..ffeb808525821a51a767f5bd91fbd8d27bd84dba 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -281,7 +281,14 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+     }
+     coverage::finish(cx)?;
+     let interlock = if rog::declared(cx) {
+-        Some(rog::mode(cx)?)
++        if cx.profile.fields().fragment.pixel_interlock {
++            Some(rog::mode(cx)?)
++        } else {
++            // KosmicKrisp on Apple Silicon lacks VK_EXT_fragment_shader_interlock; degrade
++            // cleanly (like ColorInput) rather than aborting Core Animation's inplace_copy_lph.
++            cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
++            None
++        }
+     } else {
+         None
+     };

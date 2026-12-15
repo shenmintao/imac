@@ -17,6 +17,8 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Uninitialized arena allocation for callers that immediately overwrite all `size` bytes.
+void* alloc_raw(size_t size);
 void free(void* p);
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);
@@ -50,6 +52,9 @@ void wake_all(std::atomic<uint32_t>* word);
 void futex_wake_one(std::atomic<uint32_t>* word);
 void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
-bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns);
+// interrupted, when given, says a signal ended the wait (futex EINTR) rather than a
+// wake: the caller decides whether to re-enter or report it, as XNU's abortable waits do.
+bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns,
+          bool* interrupted = nullptr);
 
 }  // namespace idroid::shm

@@ -47,6 +47,20 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
 
+// NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
+uint32_t net_ipv4_source();
+bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
+void necp_route_event();
+bool necp_has_route_watch();
+void necp_route_tick();
+void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
+int necp_clofork(int fd, int flags = -1);
+void net_fd_closed(int fd);
+void necp_before_fork();
+void necp_after_fork();
+enum class NecpReset { Fork, Spawn, Exec };
+void necp_reset(NecpReset how);
+
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
@@ -57,6 +71,9 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path);
 int32_t volume_dev(int fd);
+
+// The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
+int32_t audit_auid_of(int32_t asid);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

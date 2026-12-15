@@ -74,7 +74,7 @@ int err(int e) {
 #endif
 }
 
-int open_flags_to_linux(int d) {
+int open_flags_to_linux(int d, const char* host_path) {
   int l = d & O_ACCMODE_;
   if (d & O_NONBLOCK_) l |= O_NONBLOCK;
   if (d & O_APPEND_) l |= O_APPEND;
@@ -89,7 +89,14 @@ int open_flags_to_linux(int d) {
 #ifdef __APPLE__
   if (d & O_SYMLINK_) l |= O_SYMLINK;
 #else
-  if (d & O_SYMLINK_) l |= O_PATH | O_NOFOLLOW;
+  if (d & O_SYMLINK_) {
+    // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
+    // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+    // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
+    l |= O_NOFOLLOW;
+    struct stat st;
+    if (!host_path || lstat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) l |= O_PATH;
+  }
 #endif
   return l;
 }
@@ -135,6 +142,7 @@ constexpr const char* kModeAttr = "user.idroid.mode";
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -177,6 +185,7 @@ bool is_immutable_system_path(const char* host_path) {
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -194,8 +203,50 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   return 0;
 }
 
+bool g_macos_ssv = false;
+
+bool is_macos_sealed_guest_path(const char* guest_path) {
+  if (!g_macos_ssv || !guest_path) return false;
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
+  };
+  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
+         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+}
+
+bool is_macos_sealed_host_path(const char* host_path) {
+  if (!g_macos_ssv || !host_path) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  if (!rl || strncmp(host_path, root, rl) != 0) return false;
+  const char* rel = host_path + rl;
+  return rel[0] == '/' && is_macos_sealed_guest_path(rel);
+}
+
+bool is_macos_sealed_fd(int fd) {
+  if (!g_macos_ssv || fd < 0) return false;
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return is_macos_sealed_host_path(buf);
+}
+
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
-  if (host_path && is_immutable_system_path(host_path)) return 0;
+  char fd_buf[4096];
+  const char* p = host_path;
+  if (!p && fd >= 0) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+    if (n > 0) {
+      fd_buf[n] = 0;
+      p = fd_buf;
+    }
+  }
+  if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
+  if (p && is_immutable_system_path(p)) return 0;
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? os::xattr_fget(fd, kFlagsAttr, &flags, 4)
                       : os::xattr_get(host_path, kFlagsAttr, &flags, 4, follow);
@@ -223,10 +274,50 @@ uint32_t default_owner(const char* host_path, int fd) {
   }
 #endif
   const char* m = strstr(host_path, "/private/var/mobile");
-  return m && (m[19] == 0 || m[19] == '/') ? 501 : 0;
+  if (m && (m[19] == 0 || m[19] == '/')) return 501;
+  const char* u = strstr(host_path, "/Users/");
+  if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
+  return 0;
+}
+
+// Whether host_path is under the installed apps' directory: at the start of the guest's path,
+// so a tree of the same names deeper down is no installed app's.
+static bool in_app_bundles(const char* host_path) {
+  static constexpr char kApps[] = "/private/var/containers/Bundle/Application/";
+  const size_t root = path::root_len() > 1 ? path::root_len() : 0;
+  return !strncmp(host_path, path::root(), root) && !strncmp(host_path + root, kApps, sizeof kApps - 1);
+}
+
+// An app runs as mobile and does not own its bundle, so iOS refuses it changes there. Only
+// mobile and only the apps' directory are asked: elsewhere a file recorded as root's here is
+// often a service's own on a device, and the full check would refuse that service.
+int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing) {
+  constexpr uint32_t kMobile = 501;
+  if (euid != kMobile || !in_app_bundles(host_path)) return 0;
+  struct ::stat st;
+  if (existing && lstat(host_path, &st) != 0) return 0;  // the call itself says what is missing
+  char parent[path::kMax];
+  const size_t length = static_cast<size_t>(strrchr(host_path, '/') - host_path);
+  if (length >= sizeof parent) return 0;
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  if (stat(parent, &st) != 0) return 0;
+  apply_guest_mode(st, parent, -1);
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
+int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid) {
+  if (!in_app_bundles(from) && !in_app_bundles(to)) return 0;  // no lookup for other renames
+  struct ::stat st;
+  // A missing source is the rename's ENOENT, whatever the destination's directory allows.
+  if (lstat(from, &st) != 0) return 0;
+  if (int e = app_bundle_denies(from, euid, egid, true)) return e;
+  return app_bundle_denies(to, euid, egid, false);
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;
@@ -259,6 +350,13 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  // WebKit counts a body once while its Blobs entry has at least one record link.
+  if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
+    uint32_t links;
+    ssize_t n = fd >= 0 ? os::xattr_fget(fd, kBlobLinks, &links, sizeof links)
+                        : os::xattr_get(host_path, kBlobLinks, &links, sizeof links, false);
+    if (n == sizeof links) st.st_nlink = links;
+  }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) st.st_uid = st.st_gid = 0;

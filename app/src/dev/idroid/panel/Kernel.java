@@ -9,8 +9,6 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -21,11 +19,9 @@ import java.net.Socket;
 final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
-    /**
-     * The port of the running system's panel link; the speaker's is the one after it.
-     * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
-     */
-    static volatile int panelPort = PanelLink.PORT;
+    static volatile BootStats stats;
+    private static volatile String activeMacPanelSpec;
+    private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -46,64 +42,160 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        return boot(c, false);
+    }
+
+    static synchronized State safeBoot(Context c) throws IOException {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
+            throw new IOException(c.getString(R.string.safe_setup));
+        if (DownloadService.running())
+            throw new IOException(c.getString(R.string.settings_device_busy));
+        if (Installer.busy())
+            throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        offline(c);
+        return boot(c, true);
+    }
+
+    private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
-        panelPort = savedPort(c);  // of a system an earlier app process booted
-        if (panelAnswers()) return State.RUNNING;
+        ExitReport.finish();
+        NetworkLink.start(c, home(c));
+        AndroidFolder.start(c, Device.current(c));
+        if (panelAnswers(c)) {
+            if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
+            return State.RUNNING;
+        }
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
+        BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        stats = boot;
         File home = home(c);
-        java.util.List<String> extra = lines(new File(home, "ikernel.args"));
-        Integer override = overridePort(extra);
-        int port = override != null ? override : freePorts();
+        java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        OrientationLockSync.forget(c);
+        new InstallJobs(home).discardPreviews();
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        // The panel and the speaker on sockets in the app's own directory, not TCP ports on
+        // 127.0.0.1 that any program on the phone could connect to (#1521) or already hold
+        // (#114). --panel-port in ikernel.args opens TCP too, for tools/panel.py.
+        cmd.add("--panel-port");
+        cmd.add("0");
+        cmd.add("--panel-socket");
+        cmd.add(PanelLink.socketPath(c).getPath());
+        cmd.add("--audio-socket");
+        cmd.add(AudioLink.socketPath(c).getPath());
+        Device device = Device.current(c);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
+        cmd.add("--torch-socket");
+        cmd.add(TorchLink.socketPath(c).getPath());
+        if (device.ios()) {
+            cmd.add("--wifi-socket");
+            cmd.add(WifiLink.socketPath(c).getPath());
+        }
+        // Read once so a change during startup takes effect on the next boot.
+        boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(CameraLink.ENABLED, true);
+        GuestFiles.install(c, new File(home, "root"), camera);
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
-        java.util.List<String> gpu = Gpu.start(c, home);
+        PhoneDisplay display = null;
+        String macPanelSpec = null;
+        if (device == Device.PHONE) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            try {
+                display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+            } catch (IllegalArgumentException e) {
+                return launchFailed(c, boot, "Invalid phone display option", e);
+            }
+            // Use the resolved scale, including Battery Saver and command-line overrides.
+            // A pre-upgrade installation may have an untracked cache at either scale.
+            int scale = display == null ? 3 : display.scale;
+            int previous = prefs.getInt("boot-scale", 0);
+            if (previous != scale) {
+                if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
+                    prefs.edit().putInt("boot-scale", scale).commit();
+                else Log.w(TAG, "could not refresh MobileGestalt scale");
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        } else if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            macPanelSpec = MacDesktop.panelSpec(geom);
+            cmd.add("--panel");
+            cmd.add(macPanelSpec);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        if (cpuDisplay) {
+            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
+            // rate is passed here, so that it holds for either way of drawing.
+            int limited = Gpu.limitedRate(c);
+            if (limited > 0) {
+                cmd.add("--refresh");
+                cmd.add(String.valueOf(limited));
+            }
+        }
+        if (device.ios() && (cpuDisplay || gpu.contains("backboardd"))) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
             // depends on timing: a Pixel 6 whose shared cache traps on few PAC instructions
             // aborts every time, the same phone kept busy does not. Without Core Animation's
             // asynchronous layers the path is not taken. Like the GPU's options this is a
-            // --guest-env: one of ikernel's 16, not given to the programs --only leaves out,
-            // and replaced by a later one of the same name in ikernel.args.
-            cmd.add("--guest-env");
+            // --system-env: one of ikernel's 16, given to every program whatever --only
+            // names, and replaced by a later one of the same name in ikernel.args.
+            cmd.add("--system-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
-        if (override == null && port != PanelLink.PORT) {
-            cmd.add("--panel-port");
-            cmd.add(String.valueOf(port));
-        }
         cmd.addAll(extra);
-        java.util.List<String> program = lines(new File(home, "ikernel.run"));
+        boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
+        java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        File ended = new File(home, "ikernel.reboot");
+        ended.delete();  // what an earlier system said as it ended
+        final int thisBoot = generation;
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
-            panelPort = port;
-            savePort(c, port);
+            synchronized (boot) {
+                boot.launched = android.os.SystemClock.elapsedRealtime();
+                boot.child = process;
+                boot.gpu = requestsGpu;
+                boot.serviceGpu = gpu.contains("--gpu-only");
+            }
+            ExitReport.watch(c, process);
+            activeMacPanelSpec = macPanelSpec;
+            saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
+            watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
-            Log.e(TAG, "cannot start ikernel", e);
-            return State.FAILED;
+            return launchFailed(c, boot, "cannot start ikernel", e);
         }
+    }
+
+    private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+        synchronized (boot) { boot.failed = true; }
+        ExitReport.save(c, 0, 0, 0);
+        Log.e(TAG, reason, e);
+        return State.FAILED;
     }
 
     /**
@@ -201,125 +293,244 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
-        if (process == null) panelPort = savedPort(c);
+        BackgroundService.stop();
+        if (!d.ios()) WifiLink.stop();
+        ExitReport.finish();
         killAll();
+        stats = null;
         process = null;
-        // The processes are ending, not ended: until the old system's panel link is gone a
-        // boot would take it for a running system of the new device and start nothing.
+        activeMacPanelSpec = null;
+        saveMacPanelSpec(c, null);
+        // The processes are ending, not ended: the new device's system starts once the old
+        // one's panel link is gone (its own socket), not beside the old one's last moments.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+        while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
     }
 
-    /** Powers the phone off: ends every guest process. */
-    static synchronized void shutdown() {
-        killAll();
-        process = null;
-    }
-
-    /**
-     * Does a system serve the panel link? A connection alone does not say so: another
-     * program may listen on the port (a Frida server's default is 27042, #114), and taken
-     * for a running system it left the screen black with nothing booted. A panel sends its
-     * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
-     */
-    private static boolean panelAnswers() {
-        int port = panelPort;
-        if (port <= 0) return false;
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", port), 300);
-            s.setSoTimeout(1000);
-            byte[] magic = new byte[4];
-            new java.io.DataInputStream(s.getInputStream()).readFully(magic);
-            return java.nio.ByteBuffer.wrap(magic).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt()
-                    == PanelLink.POWER;
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    /**
-     * Effective `--panel-port` from ikernel.args (last value wins, matching kernel/main.cpp),
-     * or null when absent. Preserves 0 (disabled).
-     */
-    private static Integer overridePort(java.util.List<String> args) {
-        Integer port = null;
-        for (int i = 0; i < args.size(); i++) {
-            String arg = args.get(i);
-            if (!arg.startsWith("-")) break;
-            if ("--panel-port".equals(arg) && i + 1 < args.size()) {
+    static synchronized void offline(Context c) throws IOException {
+        synchronized (bootLock) { ++generation; }
+        switchTo(c, Device.PHONE);
+        if (panelAnswers(c)) throw new IOException("iOS is still running");
+        for (int i = 0; i < 30; ++i) {
+            File[] all = new File("/proc").listFiles();
+            if (all == null) throw new IOException("Cannot check iOS processes");
+            boolean alive = false;
+            for (File f : all) {
                 try {
-                    int p = Integer.parseInt(args.get(++i));
-                    port = p > 0 && p < 65535 ? p : 0;
-                } catch (NumberFormatException e) {
-                    port = 0;
-                }
-            } else if (i + 1 < args.size()) {
-                i++;  // every ikernel option takes one value
+                    if (Os.stat(f.getPath()).st_uid == android.os.Process.myUid()
+                            && Os.readlink(f + "/exe").endsWith("/libikernel.so")) {
+                        alive = true;
+                        break;
+                    }
+                } catch (ErrnoException ignored) { }
             }
+            if (!alive) return;
+            android.os.SystemClock.sleep(100);
         }
-        return port;
+        throw new IOException("iOS processes are still running");
+    }
+
+    /** Where a deleted system goes until it is all deleted (deleteSystem, finishDeleting). */
+    static File trash(Context c) {
+        return new File(c.getFilesDir(), "deleting");
     }
 
     /**
-     * The port for a boot's panel link: PanelLink.PORT where it and the one after it (the
-     * speaker's) can be bound, else the first such pair after them. The system killAll just
-     * ended may hold its sockets a moment longer, so the usual pair is given a second.
+     * Takes a device's system away (tiann/iDroid#1291): its root, with the apps and data on
+     * it, and what is left of a download or an install, so that the device has no firmware
+     * again. The device's settings and logs stay. A system that runs is powered off first.
+     * All of it is moved aside under boot's lock, so a boot asked for meanwhile finds no
+     * firmware; finishDeleting then frees the storage. Returns whether all of it moved. Run
+     * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
-    private static int freePorts() {
-        long deadline = android.os.SystemClock.uptimeMillis() + 1000;
-        while (!canBind(PanelLink.PORT) || !canBind(PanelLink.PORT + 1)) {
-            if (android.os.SystemClock.uptimeMillis() < deadline) {
-                android.os.SystemClock.sleep(50);
-                continue;
+    static synchronized boolean deleteSystem(Context c, Device d) {
+        AndroidFolder.stop(d);
+        if (d == Device.current(c)) switchTo(c, d);
+        File home = d.home(c), trash = trash(c);
+        trash.mkdirs();
+        boolean moved = true;
+        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares"}) {
+            File f = new File(home, name);
+            if (!f.exists()) continue;
+            File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
+            if (!f.renameTo(to)) {
+                Log.w(TAG, "cannot move " + f + " aside");
+                moved = false;
             }
-            for (int port = PanelLink.PORT + 2; port < PanelLink.PORT + 34; port += 2) {
-                if (canBind(port) && canBind(port + 1)) {
-                    Log.w(TAG, "another program has port " + PanelLink.PORT + ": the panel link on " + port);
-                    return port;
-                }
-            }
-            break;  // none: as before, and ikernel.log says that it cannot listen
         }
-        return PanelLink.PORT;
+        return moved;
     }
 
-    private static boolean canBind(int port) {
-        try (java.net.ServerSocket s = new java.net.ServerSocket()) {
-            s.setReuseAddress(true);  // as ikernel binds it (SO_REUSEADDR)
-            s.bind(new InetSocketAddress("127.0.0.1", port));
-            return true;
-        } catch (IOException e) {
-            return false;
+    /** Deletes what deleteSystem moved aside, a deletion an ended app left too; returns whether all is gone. */
+    static boolean finishDeleting(Context c) {
+        return FirmwareInstall.deleteTree(trash(c));
+    }
+
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
+        switchTo(c, Device.PHONE);
+        boot(c);
+    }
+
+    /** Restarts macOS with freshly resolved panel geometry when desktop settings change. */
+    static synchronized void restartMac(Context c) {
+        if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
+        switchTo(c, Device.MAC);
+        boot(c);
+    }
+
+    /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
+    static String runningMacPanelSpec() {
+        Process p = process;
+        return p != null && p.isAlive() ? activeMacPanelSpec : null;
+    }
+
+    /**
+     * Probes whether macOS is running (in this process or reattached from an earlier app process)
+     * and returns its panel spec, "" if running with unknown geometry, or null if not running.
+     * Performs socket I/O when process is null; call off the main thread.
+     */
+    static synchronized String probeRunningMacPanelSpec(Context c) {
+        if (Device.current(c) != Device.MAC) return null;
+        Process p = process;
+        if (p != null && p.isAlive()) {
+            if (activeMacPanelSpec != null && !activeMacPanelSpec.isEmpty()) return activeMacPanelSpec;
+            return savedMacPanelSpec(c);
         }
+        if (!panelAnswers(c)) return null;
+        return savedMacPanelSpec(c);
     }
 
-    /** The port the device's running system was booted with: kept for a later app process. */
-    private static File portFile(Context c) {
-        return new File(home(c), "panel.port");
+    private static File macPanelFile(Context c) {
+        return new File(Device.MAC.home(c), "mac-panel");
     }
 
-    private static int savedPort(Context c) {
-        java.util.List<String> saved = lines(portFile(c));
-        try {
-            int port = saved.isEmpty() ? PanelLink.PORT : Integer.parseInt(saved.get(0));
-            return port >= 0 && port < 65535 ? port : PanelLink.PORT;
-        } catch (NumberFormatException e) {
-            return PanelLink.PORT;
-        }
+    private static String savedMacPanelSpec(Context c) {
+        java.util.List<String> lines = lines(macPanelFile(c));
+        return lines.isEmpty() ? "" : lines.get(0);
     }
 
-    private static void savePort(Context c, int port) {
-        File f = portFile(c);
-        if (port == PanelLink.PORT) {
+    private static void saveMacPanelSpec(Context c, String spec) {
+        File f = macPanelFile(c);
+        lastMacPanelFile = f;
+        if (spec == null || spec.isEmpty()) {
             f.delete();
             return;
         }
         try (java.io.FileWriter w = new java.io.FileWriter(f)) {
-            w.write(port + "\n");
+            w.write(spec + "\n");
         } catch (IOException e) {
-            Log.w(TAG, "cannot keep the panel link's port", e);
+            Log.w(TAG, "cannot keep macOS panel geometry", e);
+        }
+    }
+
+    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    interface EndListener {
+        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
+        void onEnd(boolean restart);
+    }
+
+    /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
+    static volatile EndListener onEnd;
+
+    /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
+    private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
+
+    // watchEnd may already have consumed ikernel.reboot when ExitReport runs.
+    static boolean expectedExit(int status) {
+        return status == 0 || status == HALT_STATUS || status == RESTART_STATUS;
+    }
+
+    /**
+     * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
+     * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
+     * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
+     * the latest, under the lock a boot and a watcher's report share, its end is taken as
+     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
+     * does not report it as a failure), and the system is shut down. Then the activity on
+     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
+     * links (new ports) for a restart.
+     */
+    private static void watchEnd(Context c, Process p, File ended, int boot) {
+        Thread t = new Thread(() -> {
+            try {
+                p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            boolean restart;
+            synchronized (bootLock) {
+                if (boot != generation) return;  // a later boot owns the marker and the screen
+                String how = null;
+                try {
+                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                            java.nio.charset.StandardCharsets.US_ASCII).trim();
+                } catch (IOException e) {
+                    // none: the status says it, or the system ended otherwise
+                }
+                ended.delete();
+                int status = p.exitValue();
+                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                ++generation;  // this boot's end is no failure
+                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+            }
+            shutdown();
+            EndListener l = onEnd;
+            if (l != null) l.onEnd(restart);
+            else if (restart) boot(c);
+        }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Powers the phone off: ends every guest process. */
+    static synchronized void shutdown() {
+        BackgroundService.stop();
+        WifiLink.stop();
+        ExitReport.finish();
+        TorchLink.turnOff();
+        killAll();
+        stats = null;
+        process = null;
+        activeMacPanelSpec = null;
+        File f = lastMacPanelFile;
+        if (f != null) f.delete();
+    }
+
+    /**
+     * Settings' "Shut down all instances": ends every running iDroid process, including
+     * guests left by an earlier boot, the GPU host and its helpers, and stops the background
+     * service. The caller then removes the app's tasks and ends this process, so Android can
+     * reclaim all of iDroid's memory.
+     */
+    static synchronized void shutdownAll() {
+        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        shutdown();
+    }
+
+    /**
+     * Does a system serve the panel link? Its socket is in the app's own directory, where only
+     * this app's processes can listen, so a listener there is one of its systems, and taking a
+     * connection is enough: no other program can hold it (a TCP port could be another's, a
+     * Frida server's default is 27042, #114), and waiting for the panel's first message could
+     * take a slow system for a gone one and end it. A listener whose queue is full answers too.
+     * Not on the main thread.
+     */
+    private static boolean panelAnswers(Context c) {
+        File path = PanelLink.socketPath(c);
+        if (!path.exists()) return false;
+        // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.
+        if (DisplayLink.LOADED) return DisplayLink.listening(path.getPath());
+        try {
+            HostSocket.connect(path).close();
+            return true;
+        } catch (IOException e) {
+            return false;
         }
     }
 

@@ -5,6 +5,7 @@
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
 #include <cstdint>
+#include <optional>
 
 #include "mig.h"
 #include "trap.h"
@@ -18,21 +19,32 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+void processor_set_counts(uint32_t& tasks, uint32_t& threads);
+bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
 int current_task();
+// Subscribe the current task to remote fileport releases. Returns its slot or -1.
+int watch_fileports();
+void notify_fileport_drop(int task);
 
 // Processes: a new task for a spawned child (inherits the parent's special ports), the
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
-int task_create_for_spawn(int32_t pid, int parent_task);
+int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
-void task_destroy(int task);
+// A late reaper must not destroy another process that reused the slot.
+void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);
+// Published deferred reclamation ring range per task (for mach_vm_deferred_reclamation_buffer_query).
+void set_reclaim_buffer(uint64_t addr, uint64_t size);
+bool get_reclaim_buffer(int task, uint64_t* addr, uint64_t* size);
+// A send right to the restricted task_name port.
+uint32_t task_name_port_name(int task, int32_t expected_pid);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);
@@ -47,8 +59,10 @@ int registered_set(int task, int which, uint32_t name);
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
-// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+// timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
+// How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
+int semaphore_waiters(uint32_t name);
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
@@ -70,10 +84,18 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
+// its name, which a task that has one already keeps.
+uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
+// Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
+uint64_t kobject_key(uint32_t name, mig::Kobj kind);
+// Inserts a send right in this task's space to the alive `kind` kernel object identified
+// by `key` (returns its name, or 0 if it is no longer alive in this task).
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind);
 
 // mach_msg return codes.
 enum : uint32_t {
@@ -146,12 +168,16 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, uint32_t* out_member = nullptr,
+                      bool* out_more = nullptr);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
+using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
-void clear_ready_hook(uint32_t name);
+void set_ready_batch_hook(ReadyBatchHook hook);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

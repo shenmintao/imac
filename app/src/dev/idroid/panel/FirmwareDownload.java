@@ -6,6 +6,7 @@ import android.content.Context;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -27,8 +28,9 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
-import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
+import java.util.zip.ZipException;
 
 /**
  * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
@@ -110,9 +112,9 @@ final class FirmwareDownload {
         File part = part(c, member), list = chunks(c, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
+        long have = part.length();
+        if (have > size) return got;  // not this member's
         if (!list.exists()) {
-            long have = part.length();
-            if (have > size) return got;  // not this member's
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
@@ -131,7 +133,10 @@ final class FirmwareDownload {
                 int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
                 if (i < 0 || i >= got.length) continue;
                 long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
-                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
+                if (n >= 0 && n <= chunkSize(size, i)) {
+                    // A progress record cannot vouch for bytes past the end of a truncated part.
+                    got[i] = Math.max(got[i], Math.min(n, have - i * CHUNK));
+                }
             } catch (NumberFormatException e) {
                 // not a line of this format: ignored
             }
@@ -161,14 +166,22 @@ final class FirmwareDownload {
     }
 
     static void delete(Context c) {
-        for (String m : Device.current(c).members) {
-            file(c, m).delete();
-            part(c, m).delete();
-            chunks(c, m).delete();
-            new File(chunks(c, m).getPath() + ".new").delete();
-        }
+        for (String m : Device.current(c).members) deleteMember(c, m);
         status.phase = Phase.IDLE;
         status.done = 0;
+    }
+
+    static boolean deleteMember(Context c, String member) {
+        File list = chunks(c, member);
+        File part = part(c, member);
+        boolean deleted = true;
+        for (File f : new File[] {part, new File(part.getPath() + ".inflated"), list, new File(list.getPath() + ".new"), file(c, member)}) {
+            if (!f.delete() && f.exists()) {
+                Log.w(TAG, "cannot delete " + f);
+                deleted = false;
+            }
+        }
+        return deleted;
     }
 
     private static long sizeOf(Context c, String member) {
@@ -275,7 +288,7 @@ final class FirmwareDownload {
 
     // ---- the archive ----
 
-    private static final class Member {
+    static final class Member {
         String name;
         int method;       // 0 stored, 8 deflated
         long crc, size, compressedSize, header;  // header: the local header's offset
@@ -285,7 +298,8 @@ final class FirmwareDownload {
     /** The members to fetch, where they are in the archive, from its end (the central directory). */
     private List<Member> plan() throws IOException {
         etag = null;
-        byte[] tail = get(-1, 65536);  // also takes the archive's ETag, which later ranges are bound to
+        long tailFrom = FirmwareRange.tailStart(device.ipswSize, 65536);
+        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's ETag, which later ranges are bound to
         ByteBuffer b = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
         int eocd = -1;
         for (int i = tail.length - 22; i >= 0; i--)
@@ -306,7 +320,7 @@ final class FirmwareDownload {
             cdSize = r.getLong(40);
             cdOffset = r.getLong(48);
         }
-        if (cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
+        if (cdSize <= 0 || cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
         ByteBuffer cd = ByteBuffer.wrap(get(cdOffset, (int) cdSize)).order(ByteOrder.LITTLE_ENDIAN);
         List<Member> plan = new ArrayList<>();
         for (int p = 0; p + 46 <= cd.limit() && cd.getInt(p) == 0x02014b50; ) {
@@ -351,7 +365,9 @@ final class FirmwareDownload {
 
     // ---- the members ----
 
-    private void fetch(Member m) throws IOException {
+    void fetch(Member m) throws IOException {
+        if (m.method == 8 && m.size > (256L << 20))
+            throw new Failed("deflated member of " + m.size + " bytes", false);
         File part = part(context, m.name), whole = file(context, m.name), list = chunks(context, m.name);
         long size = m.compressedSize;
         long[] got = chunksGot(context, m.name, size);
@@ -367,7 +383,9 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
-            if (!list.exists()) {
+            if (!list.exists() || part.length() < size) {
+                // Also replace a stale list before extending a short file: otherwise
+                // a second interruption would count the new zero-filled tail as data.
                 // A .part an earlier build wrote from its start, or none: the list says what of
                 // it is there before the .part is made whole size (which ends what an earlier
                 // build's .part says by its length). Written aside and renamed, so a list is
@@ -384,22 +402,38 @@ final class FirmwareDownload {
                 if (!next.renameTo(list)) throw new IOException("cannot rename " + next);
             }
             try (RandomAccessFile file = new RandomAccessFile(part, "rw");
-                 FileOutputStream log = new FileOutputStream(list, true)) {
+                 FileOutputStream log = FirmwareChunkLog.append(list)) {
                 if (file.length() != size) file.setLength(size);
                 download(m, file.getChannel(), log, todo, got);
             }
         }
         status.phase = Phase.VERIFYING;
         if (m.method == 8) {
-            byte[] data = inflate(readAll(part), m.size);
-            if (crc(data) != m.crc) {
+            File inflated = new File(part.getPath() + ".inflated");
+            try {
+                if (inflateToFile(part, inflated, m.size) != m.crc)
+                    throw new Failed(m.name + ": wrong checksum", false);
+            } catch (Failed corrupt) {
+                // The list marks the compressed bytes complete. Retrying with it would
+                // just inflate the same bad stream. Keep the other members and keep
+                // this one too on pause or an I/O failure writing the output.
+                inflated.delete();
                 part.delete();
                 list.delete();
-                throw new Failed(m.name + ": wrong checksum", false);
+                status.done = have(context);
+                throw corrupt;
+            } catch (IOException e) {
+                inflated.delete();
+                throw e;
             }
-            try (OutputStream out = new FileOutputStream(part)) {
-                out.write(data);
+            if (!inflated.renameTo(whole)) {
+                inflated.delete();
+                throw new Failed("cannot rename " + inflated, false);
             }
+            part.delete();
+            list.delete();
+            Log.i(TAG, "firmware: " + m.name + " downloaded");
+            return;
         } else if (crc(part) != m.crc) {
             addDone(-part.length());
             part.delete();
@@ -552,31 +586,27 @@ final class FirmwareDownload {
         return crc.getValue();
     }
 
-    private static long crc(byte[] data) {
+    private long inflateToFile(File src, File dst, long size) throws IOException {
         CRC32 crc = new CRC32();
-        crc.update(data);
-        return crc.getValue();
-    }
-
-    private static byte[] inflate(byte[] raw, long size) throws IOException {
-        if (size > (64 << 20)) throw new Failed("deflated member of " + size + " bytes", false);
         Inflater inf = new Inflater(true);
-        try {
-            inf.setInput(raw);
-            byte[] out = new byte[(int) size];
-            int n = 0;
-            while (n < out.length && !inf.finished()) {
-                int k = inf.inflate(out, n, out.length - n);
-                if (k == 0 && (inf.needsInput() || inf.needsDictionary())) break;
-                n += k;
+        long total = 0;
+        byte[] buf = new byte[65536];
+        try (InputStream in = new InflaterInputStream(new FileInputStream(src), inf, 65536);
+             OutputStream out = new FileOutputStream(dst)) {
+            for (int n; (n = in.read(buf)) > 0; ) {
+                if (stopped) throw new Stopped();
+                total += n;
+                if (total > size) throw new Failed("deflated member larger than expected", false);
+                crc.update(buf, 0, n);
+                out.write(buf, 0, n);
             }
-            if (n != out.length) throw new Failed("short deflated member", false);
-            return out;
-        } catch (DataFormatException e) {
+        } catch (ZipException | EOFException e) {
             throw new Failed("bad deflated member", false);
         } finally {
             inf.end();
         }
+        if (total != size) throw new Failed("short deflated member", false);
+        return crc.getValue();
     }
 
     private static byte[] readAll(File f) throws IOException {
@@ -594,20 +624,25 @@ final class FirmwareDownload {
 
     // ---- HTTP ----
 
-    /** Bytes `from`.. of the archive (from < 0: its last `count`). */
+    /** Bytes `from`..`from + count - 1` of the archive. */
     private byte[] get(long from, int count) throws IOException {
-        HttpURLConnection c = from < 0 ? open(-count, -1) : open(from, from + count - 1);
+        if (from < 0 || count <= 0 || from > device.ipswSize - count)
+            throw new Failed("bad archive range", false);
+        HttpURLConnection c = open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
-            return readAll(in);
+            return FirmwareRange.metadata(in, count);
         } finally {
             connections.remove(c);
             c.disconnect();
         }
     }
 
-    /** A range of the archive, `from` to `to` inclusive; from < 0: the last -from bytes. */
+    /** A bounded range of the archive, `from` to `to` inclusive. */
     private HttpURLConnection open(long from, long to) throws IOException {
         if (stopped) throw new Stopped();
+        if (from < 0 || to < from || to >= device.ipswSize)
+            throw new Failed("bad archive range", false);
+        String rangeHeader = FirmwareRange.requestHeader(from, to);
         HttpURLConnection c = (HttpURLConnection) new URL(device.ipswUrl).openConnection();
         connections.add(c);
         if (stopped) {  // stop() ran before the connection was in the set
@@ -617,31 +652,28 @@ final class FirmwareDownload {
         c.setConnectTimeout(20000);
         c.setReadTimeout(30000);
         c.setRequestProperty("Accept-Encoding", "identity");
-        c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
+        c.setRequestProperty("Range", rangeHeader);
         if (etag != null) c.setRequestProperty("If-Range", etag);
-        int code;
+        int code = -1;
         try {
             code = c.getResponseCode();
+            if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
+            if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
+            if (code == 416 && !FirmwareRange.unsatisfiedSameArchive(c.getHeaderField("Content-Range"), device.ipswSize))
+                throw new Failed("the firmware on Apple's server is not the expected one", false);
+            if (code == 501)
+                throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
+            if (code != 206) throw new IOException("HTTP " + code);
+            if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
+                throw new Failed("the firmware on Apple's server is not the expected one", false);
+            if (etag == null) etag = c.getHeaderField("ETag");
+            return c;
         } catch (IOException e) {
             connections.remove(c);
             c.disconnect();
+            if (code == 501 && from < 0 && device.ipswSize >= -from)
+                return open(device.ipswSize + from, device.ipswSize - 1);
             throw e;
         }
-        if (code != 206) {
-            c.disconnect();
-            connections.remove(c);
-            if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
-            if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
-            throw new IOException("HTTP " + code);
-        }
-        // Content-Range: bytes A-B/TOTAL: the archive this build knows.
-        String range = c.getHeaderField("Content-Range");
-        if (range != null && range.contains("/")) {
-            String total = range.substring(range.indexOf('/') + 1).trim();
-            if (!total.equals("*") && Long.parseLong(total) != device.ipswSize)
-                throw new Failed("the firmware on Apple's server is not the expected one", false);
-        }
-        if (etag == null) etag = c.getHeaderField("ETag");
-        return c;
     }
 }

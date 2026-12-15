@@ -401,6 +401,7 @@ inline ssize_t xattr_list(const char* path, char* list, size_t sz, bool follow) 
 }
 inline ssize_t xattr_flist(int fd, char* list, size_t sz) { return ::flistxattr(fd, list, sz); }
 
+#ifdef __aarch64__
 inline uint64_t mach_abs_time() {
   uint64_t t, off;
   asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
@@ -413,10 +414,6 @@ inline uint64_t timebase_freq() {
   return f;
 }
 
-inline void set_cloexec(int) {}
-inline void set_nonblock(int) {}
-inline void set_nosigpipe(int) {}
-
 inline uint64_t* uc_regs(ucontext_t* uc) { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
 inline const uint64_t* uc_regs(const ucontext_t* uc) { return reinterpret_cast<const uint64_t*>(uc->uc_mcontext.regs); }
 inline auto& uc_sp(ucontext_t* uc) { return uc->uc_mcontext.sp; }
@@ -425,6 +422,11 @@ inline auto& uc_pc(ucontext_t* uc) { return uc->uc_mcontext.pc; }
 inline uint64_t uc_pc(const ucontext_t* uc) { return static_cast<uint64_t>(uc->uc_mcontext.pc); }
 inline auto& uc_pstate(ucontext_t* uc) { return uc->uc_mcontext.pstate; }
 inline uint64_t uc_pstate(const ucontext_t* uc) { return static_cast<uint64_t>(uc->uc_mcontext.pstate); }
+#endif
+
+inline void set_cloexec(int) {}
+inline void set_nonblock(int) {}
+inline void set_nosigpipe(int) {}
 
 #endif
 

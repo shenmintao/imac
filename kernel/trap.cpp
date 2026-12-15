@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "commpage.h"
+#include "darwin.h"
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "os_compat.h"
@@ -52,10 +53,13 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
+  // Looking at the clock costs a third of the shortest traps: each thread does it at its first
+  // one and then at every 16th.
+  if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
@@ -100,6 +104,9 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   int n = static_cast<int>(num);
+  const uint64_t orig_x0 = x[0];
+  const uint64_t orig_x16 = x[16];
+  const uint64_t orig_pstate = os::uc_pstate(uc);
   uint64_t a[9];
   if (n == 0) {
     n = static_cast<int>(x[0]);
@@ -111,13 +118,57 @@ void dispatch(ucontext_t* uc) {
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+  if (__builtin_expect(n == gen::B_sigreturn, 0)) {
+    int err = 0;
+    if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
+      ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
+           (unsigned long long)a[0], (unsigned long long)a[1],
+           (unsigned long long)os::uc_pc(uc));
+      return;
+    }
+    constexpr uint64_t kCarry = 1ull << 29;
+    if (err) {
+      x[0] = static_cast<uint64_t>(err);
+      os::uc_pstate(uc) |= kCarry;
+    } else {
+      x[0] = 0;
+      x[1] = 0;
+      os::uc_pstate(uc) &= ~kCarry;
+    }
+    return;
+  }
   Sys r = bsd(c, n, a);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
   constexpr uint64_t kCarry = 1ull << 29;
-  if (r.err) {
+  if (__builtin_expect(r.err != 0, 0)) {
+    if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
+      switch (n) {
+        case gen::B_read: case gen::B_read_nocancel:
+        case gen::B_write: case gen::B_write_nocancel:
+        case gen::B_pread: case gen::B_pread_nocancel:
+        case gen::B_pwrite: case gen::B_pwrite_nocancel:
+        case gen::B_readv: case gen::B_readv_nocancel:
+        case gen::B_writev: case gen::B_writev_nocancel:
+        case gen::B_wait4: case gen::B_wait4_nocancel:
+        case gen::B_accept: case gen::B_accept_nocancel:
+        case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
+        case gen::B_recvmsg: case gen::B_recvmsg_nocancel:
+        case gen::B_sendto: case gen::B_sendto_nocancel:
+        case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
+        case gen::B_flock:
+          c.th->restart_pc = os::uc_pc(uc) - 4;
+          c.th->restart_x0 = orig_x0;
+          c.th->restart_x16 = orig_x16;
+          c.th->restart_pstate = orig_pstate;
+          c.th->can_restart = 1;
+          break;
+        default:
+          break;
+      }
+    }
     x[0] = static_cast<uint64_t>(r.err);
     os::uc_pstate(uc) |= kCarry;
   } else {
@@ -125,6 +176,14 @@ void dispatch(ucontext_t* uc) {
     x[1] = r.v1;
     os::uc_pstate(uc) &= ~kCarry;
   }
+}
+
+// Every system call of the guest. A thread of a process that ends, by another one's doing, neither
+// begins one nor gets back from it.
+void dispatch(ucontext_t* uc) {
+  proc::stay_if_ending();
+  call(uc);
+  proc::stay_if_ending();
 }
 
 void guest_crashed(int sig) {

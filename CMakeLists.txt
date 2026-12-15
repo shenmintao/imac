@@ -21,9 +21,11 @@ add_executable(ikernel
   kernel/main.cpp
   kernel/log.cpp
   kernel/darwin.cpp
+  kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
   kernel/commpage.cpp
+  kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
@@ -31,12 +33,16 @@ add_executable(ikernel
   ${IDROID_PLATFORM_SRCS}
   kernel/trap.cpp
   kernel/bsd.cpp
+  kernel/bsd_aio.cpp
+  kernel/bsd_lock.cpp
   kernel/bsd_fd.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
   kernel/bsd_net.cpp
+  kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
+  kernel/fileport.cpp
   kernel/codesign.cpp
   kernel/mach.cpp
   kernel/mig.cpp
@@ -44,10 +50,14 @@ add_executable(ikernel
   kernel/iosurface.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sem.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/sensors.cpp
+  kernel/torch.cpp
+  kernel/wifi.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
