@@ -26,6 +26,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "os_compat.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -828,6 +829,14 @@ bool associated() {
 int open_kev_socket() {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) != 0) return -1;
+#ifdef __APPLE__
+  os::set_cloexec(pair[0]);
+  os::set_cloexec(pair[1]);
+  os::set_nonblock(pair[0]);
+  os::set_nonblock(pair[1]);
+  os::set_nosigpipe(pair[0]);
+  os::set_nosigpipe(pair[1]);
+#endif
   int write_fd = fcntl(pair[1], F_DUPFD_CLOEXEC, 920);
   close(pair[1]);
   if (write_fd < 0) {

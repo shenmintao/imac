@@ -449,15 +449,22 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-    // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
-    surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
-                         (features_ & RGFX_FEATURE_SURFACE_CACHE);
+    // On 16 KiB Apple Silicon hosts, SURFACE_PAGES | SURFACE_CACHE are withheld until the driver
+    // negotiates RGFX_FEATURE_PAGES_16K and enters DRIVER_READY, so check whether they will be
+    // active when choosing SURFACE_ORDER, then compute surfaces_in_place_ after re-reading features_.
+    const bool expect_surfaces_in_place =
+        ram_size_ != 0 &&
+        (((features_ & RGFX_FEATURE_SURFACE_PAGES) && (features_ & RGFX_FEATURE_SURFACE_CACHE))
+#ifdef __APPLE__
+         || (features_ & RGFX_FEATURE_PAGES_16K)
+#endif
+        );
     // Negotiate commit ordering whenever offered (needed for cross-queue ordering such as async
     // replaceRegion: uploads even when surfaces are copied). For cached surfaces in place, also
     // negotiate surface ordering: an import-time wait cannot order later writes to the same
     // texture.
     uint64_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER;
-    if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER;
+    if (expect_surfaces_in_place) carried |= RGFX_FEATURE_SURFACE_ORDER;
 #ifdef __APPLE__
     carried |= RGFX_FEATURE_PAGES_16K;
     const uint64_t want_features = features_ & carried;
@@ -478,6 +485,9 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
+    // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
+    surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
+                         (features_ & RGFX_FEATURE_SURFACE_CACHE);
     arm_control();
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {

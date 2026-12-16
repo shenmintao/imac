@@ -313,6 +313,7 @@ void apply_cache_words(const char* host_dir, const char* file) {
     char* end;
     uint64_t addr = strtoull(line, &end, 16);
     if (end == line || *end != ' ') return;
+    addr += vm::kGuestSlide;
     char* word = end + 1;
     uint64_t w = strtoull(word, &end, 16);
     if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return;
@@ -373,6 +374,7 @@ void set_counter_rate() {
       0x2C0DB7CD8,  // caulk
   };
   auto holds = [](uint64_t addr, double v) {
+    addr += vm::kGuestSlide;
     return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
            memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
   };
@@ -384,6 +386,7 @@ void set_counter_rate() {
     return;
   }
   auto put = [](uint64_t addr, double v) {
+    addr += vm::kGuestSlide;
     if (!vm::write_code(addr, &v, sizeof v))
       fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
   };

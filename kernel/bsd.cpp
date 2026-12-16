@@ -465,20 +465,20 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
   struct stat st;
+  bool raw;
+  uint32_t rdev;
+  if (disk_node(host_path, &raw, &rdev, nullptr)) {
+    disk_stat(&st, raw, rdev);
+    d::stat_from_linux(st, gp<d::stat64_>(out));
+    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    return Sys::ok();
+  }
   int r;
   if (pre_st) {
     st = *pre_st;
     r = 0;
   } else {
     r = follow ? stat(host_path, &st) : lstat(host_path, &st);
-  }
-  bool raw;
-  uint32_t rdev;
-  if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
-    disk_stat(&st, raw, rdev);
-    d::stat_from_linux(st, gp<d::stat64_>(out));
-    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
-    return Sys::ok();
   }
   if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
     memset(&st, 0, sizeof st);

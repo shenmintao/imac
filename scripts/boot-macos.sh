@@ -281,7 +281,7 @@ if [ "$USE_GPU" = 1 ]; then
   fi
 fi
 
-"$IKERNEL" --root "$ROOT" "${GPU_ARGS[@]}" "$@" /sbin/launchd > "$BOOT_LOG" 2>&1 < /dev/null &
+"$IKERNEL" --root "$ROOT" ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$@" /sbin/launchd > "$BOOT_LOG" 2>&1 < /dev/null &
 IK_PID=$!
 
 echo "Booting iOS 27.2.1 on macOS (ikernel pid $IK_PID${USE_GPU:+, gpu-host pid ${HOST_PID:-none}})..."

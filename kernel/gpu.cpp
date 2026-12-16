@@ -460,8 +460,15 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
+#ifdef __APPLE__
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    os::set_cloexec(fd);
+    os::set_nosigpipe(fd);
+#else
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
+#endif
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
     if (fd < fileport::kPrivate) {
       const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);

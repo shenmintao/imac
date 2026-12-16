@@ -273,6 +273,12 @@ unsafe fn read_completed_info(cb: *mut AnyObject) -> CompletedInfo {
         };
         let gpu_start: f64 = send_get("GPUStartTime", || unsafe { msg_send![cb, GPUStartTime] });
         let gpu_end: f64 = send_get("GPUEndTime", || unsafe { msg_send![cb, GPUEndTime] });
+        if status_raw == CommandBufferStatus::ERROR.0 || error.is_some() {
+            log::warn!(
+                target: "reims_vgpu_metal",
+                "MTLCommandBuffer failed: status={status_raw} gpu=({gpu_start:.6}..{gpu_end:.6}) error={error:?}"
+            );
+        }
         CompletedInfo {
             status: CommandBufferStatus(status_raw),
             error,
